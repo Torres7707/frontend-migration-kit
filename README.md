@@ -147,6 +147,17 @@ npm run typecheck # scripts/typecheck-repo.mjs：parity-e2e.spec.ts 类型校验
 - 通用结构守卫：套件脚本不得硬编码项目专属鉴权路由，只允许 `/login`、`/signin`、`/oauth`、`/callback`、`/auth/callback`、`/sso` 等通用默认值，其余必须来自 `.parity/project-rules.json` 的 `authRoutePatterns`；
 - 维护者本地词表（可选、不入库）：把组织私有字样写进仓库根目录的 `.neutrality-terms.local.json`（已在 `.gitignore` 忽略），或用环境变量 `FMK_NEUTRALITY_TERMS`（JSON 字符串数组）传入；`lint` 与测试会按该词表扫描 `.github/`、`README.md`、`CHANGELOG.md`、`.parity/`、`.vscode/`。
 
+## 内部名称清单
+
+探测业务项目（`probe-exemplar` / `probe-legacy`）时，工具会自动识别可能属于内部专有的名称，并在**本机、仓库之外**生成一份「内部名称清单」，供 `npm run lint` 与测试的自检使用。
+
+- **什么时候生成**：第一次运行 `probe-exemplar` 或 `probe-legacy` 时自动生成；再次探测只做并集。
+- **识别哪些名称**：被探测项目 `package.json` 的名称与依赖里的私有 scope、`repository` / `homepage` 与 git remote 的主机及 owner/repo 段、自定义元素标签前缀与内部标签、自定义基类及其来源模块、源码里出现的非公共主机名（如内网域名）、`.npmrc` 的 registry 主机行。通用词（`login` / `user` / `api` / `src` / `components` 等）、过短候选与纯数字一律不入清单。
+- **放在哪里**：默认 `<homedir>/.frontend-migration-kit/neutrality-terms.json`（顶层 JSON 字符串数组），可用环境变量 `FMK_NEUTRALITY_HOME` 覆盖目录；同目录下另有 `neutrality-terms.state.json` 记录曾经自动识别过的候选。
+- **为什么不会上传**：清单写在仓库之外，任何 `git add -A` 都拿不到它；同时探测会幂等地把清单文件名追加进 `.git/info/exclude`（仓库内确有清单文件时再补根 `.gitignore`），`migrate.mjs guard-commit` 与 `bootstrap-done` / `mark-migrated` / `wave-next` / `parity.mjs quarantine` 会拦截任何进入暂存区或工作区的清单文件，`npm run lint` 也会拒绝被 git 跟踪的清单文件。
+- **怎么手动增删**：直接编辑该 JSON 数组即可。手动添加的条目永远保留；手动删除的自动条目不会在下次探测时被重新加回。
+- **安全边界**：识别过程对被探测项目严格只读，绝不读取 `.env*`，绝不读取任何 auth/token 行，也不会把作者姓名或邮箱写进清单。
+
 ## License
 
 [MIT](./LICENSE)

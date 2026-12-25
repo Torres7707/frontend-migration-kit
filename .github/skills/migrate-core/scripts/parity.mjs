@@ -57,6 +57,7 @@ import {
 import * as vueSfc from './lib/vue-sfc.mjs';
 import { extractOpenWcTemplateDecisions, extractOpenWcEffects, scanOpenWcPreflight } from './lib/openwc-ast.mjs';
 import { detectStack } from './lib/stack-detect.mjs';
+import { assertNoNeutralityTermsInGit } from './lib/neutrality-terms.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -2987,6 +2988,8 @@ function collectFilesRecursive(dirPath, rootDir = dirPath) {
 }
 
 function cmdQuarantine(modName, flags) {
+  // 提交拦截层：暂存/未跟踪处理前先确认没有任何内部名称清单文件进入 git
+  assertNoNeutralityTermsInGit(CWD);
   const mod = requireModule(modName);
   const reason = flags.reason || '连续门禁失败或物理硬阻塞';
   ensureDir(QUARANTINE_DIR);

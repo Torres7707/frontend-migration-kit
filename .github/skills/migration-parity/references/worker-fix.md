@@ -77,3 +77,11 @@
    node .github/skills/migrate-core/scripts/parity.mjs mark-fixed <模块名>
    ```
 4. 向主控返回摘要（不超过 5 行），**首行注明 `STATUS: FIXED` / `STATUS: BLOCKED` / `STATUS: AUTH_BLOCKED`**，附 commit hash 与实际通过单测数。
+
+## 提交前清单守卫（强制）
+- 每次显式 `git add` 之后、`git commit` 之前，**必须**运行：
+  ```bash
+  node .github/skills/migrate-core/scripts/migrate.mjs guard-commit
+  ```
+- 内部名称清单文件（`.neutrality-terms.local.json`、`neutrality-terms.json`、`neutrality-terms.state.json`）**绝不入暂存区**；一旦守卫报错，立即 `git reset HEAD -- <清单文件>` 从暂存区移除，并**立即停止本次提交**。
+- 清单内容只允许留在本机终端与仓库之外的本机目录，严禁写进任何提交、报告、日志或 `--json` 输出。

@@ -159,6 +159,11 @@ for (const relPath of scopedFiles) {
 }
 
 // 4. Reject tracked .env / .env.* files (except .env.example)
+const NEUTRALITY_TERMS_BASENAMES = new Set([
+  '.neutrality-terms.local.json',
+  'neutrality-terms.json',
+  'neutrality-terms.state.json'
+]);
 const trackedFiles = gitLsFiles();
 for (const relPath of trackedFiles) {
   const base = path.posix.basename(relPath);
@@ -183,6 +188,15 @@ for (const relPath of personalPathFiles) {
   }
 }
 
+// 6. Reject tracked neutrality terms files (清单文件绝不入库)
+const trackedTermsFiles = trackedFiles.filter((relPath) => {
+  const base = path.posix.basename(relPath);
+  return NEUTRALITY_TERMS_BASENAMES.has(base) || relPath.includes('.frontend-migration-kit/');
+});
+for (const relPath of trackedTermsFiles) {
+  errors.push(`[terms-leak] ${relPath} 内部名称清单文件不得被 git 跟踪，请从仓库中移除`);
+}
+
 if (errors.length > 0) {
   console.error(`lint-repo FAILED with ${errors.length} error(s):`);
   for (const e of errors) console.error(`  - ${e}`);
@@ -190,5 +204,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `lint-repo OK: ${mjsFiles.length} .mjs syntax-checked, ${jsonFiles.length} .json validated, ${scopedFiles.length} neutrality-scanned (${LOCAL_TERM_COUNT} local term(s)), ${trackedFiles.length} tracked files checked for .env leaks, ${personalPathFiles.length} checked for personal paths`
+  `lint-repo OK: ${mjsFiles.length} .mjs syntax-checked, ${jsonFiles.length} .json validated, ${scopedFiles.length} neutrality-scanned (${LOCAL_TERM_COUNT} local term(s)), ${trackedFiles.length} tracked files checked for .env leaks, ${personalPathFiles.length} checked for personal paths, ${trackedTermsFiles.length} tracked neutrality terms files`
 );

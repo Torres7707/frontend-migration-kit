@@ -1,12 +1,26 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { REPO_ROOT } from './test-env.mjs';
 
 // 开源中性化守卫：仓库内不保留任何组织私有字样。
-// 额外禁用词由维护者在本地提供（不入库）：
-//   1) 环境变量 FMK_NEUTRALITY_TERMS（JSON 字符串数组），或
-//   2) 仓库根目录的 .neutrality-terms.local.json（已在 .gitignore 中忽略）。
+// 额外禁用词由维护者在本地提供（不入库），按下列顺序合并去重（保证 label 编号稳定）：
+//   1) 环境变量 FMK_NEUTRALITY_TERMS（JSON 字符串数组）；
+//   2) 仓库根目录的 .neutrality-terms.local.json（已在 .gitignore 中忽略）；
+//   3) 本机内部名称清单（探测业务项目时自动生成，位于仓库之外，默认
+//      <homedir>/.frontend-migration-kit/neutrality-terms.json，可用 FMK_NEUTRALITY_HOME 覆盖目录）。
 export const NEUTRALITY_TERMS_FILE = '.neutrality-terms.local.json';
+export const MACHINE_NEUTRALITY_HOME_ENV = 'FMK_NEUTRALITY_HOME';
+export const MACHINE_NEUTRALITY_TERMS_FILE = 'neutrality-terms.json';
+
+export function getMachineNeutralityTermsPath() {
+  const override = process.env[MACHINE_NEUTRALITY_HOME_ENV];
+  const home =
+    override && override.trim()
+      ? path.resolve(override.trim())
+      : path.join(os.homedir(), '.frontend-migration-kit');
+  return path.join(home, MACHINE_NEUTRALITY_TERMS_FILE);
+}
 
 function parseTerms(raw, source) {
   let parsed;
@@ -24,15 +38,33 @@ function parseTerms(raw, source) {
 }
 
 export function loadExtraNeutralityTerms() {
+  const merged = [];
+  const seen = new Set();
+  const push = (terms) => {
+    for (const term of terms) {
+      const key = term.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(term);
+    }
+  };
+
   const fromEnv = process.env.FMK_NEUTRALITY_TERMS;
   if (fromEnv && fromEnv.trim()) {
-    return parseTerms(fromEnv, 'FMK_NEUTRALITY_TERMS');
+    push(parseTerms(fromEnv, 'FMK_NEUTRALITY_TERMS'));
   }
+
   const termsFile = path.join(REPO_ROOT, NEUTRALITY_TERMS_FILE);
   if (fs.existsSync(termsFile)) {
-    return parseTerms(fs.readFileSync(termsFile, 'utf8'), NEUTRALITY_TERMS_FILE);
+    push(parseTerms(fs.readFileSync(termsFile, 'utf8'), NEUTRALITY_TERMS_FILE));
   }
-  return [];
+
+  const machineFile = getMachineNeutralityTermsPath();
+  if (fs.existsSync(machineFile)) {
+    push(parseTerms(fs.readFileSync(machineFile, 'utf8'), '本机内部名称清单'));
+  }
+
+  return merged;
 }
 
 // 内置规则只含通用表述（不指向任何具体组织）；私有字样一律走本地词表。

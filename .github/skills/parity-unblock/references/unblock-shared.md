@@ -25,3 +25,11 @@
 - `KNOWN_UNRELATED_FAILURES`：若仍有暂未修绿的跨模块遗留失败测试文件，列出文件名（无则写 `无`）
 - 是否产生了共性底座修复 commit（及 commit hash）
 - 仓库提交信息格式摘要（供后续模块修复子代理复用）
+
+## 提交前清单守卫（强制）
+- 每次显式 `git add` 之后、`git commit` 之前，**必须**运行：
+  ```bash
+  node .github/skills/migrate-core/scripts/migrate.mjs guard-commit
+  ```
+- 内部名称清单文件（`.neutrality-terms.local.json`、`neutrality-terms.json`、`neutrality-terms.state.json`）**绝不入暂存区**；一旦守卫报错，立即 `git reset HEAD -- <清单文件>` 从暂存区移除，并**立即停止本次提交**。
+- 清单内容只允许留在本机终端与仓库之外的本机目录，严禁写进任何提交、报告、日志或 `--json` 输出。
