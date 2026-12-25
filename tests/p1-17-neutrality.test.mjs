@@ -162,3 +162,109 @@ test('parity.mjs unblock-plan classifies neutral hook/oidc/idp auth blockers und
     repo.cleanup();
   }
 });
+
+test('legacy-prober detects msal and does not false-positive on default /callback route', () => {
+  const msalRepo = initTempGitRepo({
+    'legacy-app/package.json': { name: 'legacy-app', dependencies: { react: '18.0.0' } },
+    'legacy-app/src/auth.js':
+      "import { PublicClientApplication } from '@azure/msal-browser';\nexport const pca = new PublicClientApplication({});\n"
+  });
+  try {
+    const res = runCli(
+      '.github/skills/migrate-core/scripts/migrate.mjs',
+      ['probe-legacy', '--dir', 'legacy-app', '--json'],
+      { cwd: msalRepo.dir }
+    );
+    assert.equal(res.status, 0, `probe-legacy failed: ${res.stderr}\n${res.stdout}`);
+    const profile = JSON.parse(res.stdout);
+    assert.equal(profile.authSignals.needsAuth, true);
+    assert.ok(
+      profile.authSignals.mechanisms.includes('oauth-sso'),
+      `Expected oauth-sso for msal in ${JSON.stringify(profile.authSignals.mechanisms)}`
+    );
+  } finally {
+    msalRepo.cleanup();
+  }
+
+  const callbackRepo = initTempGitRepo({
+    'legacy-app/package.json': { name: 'legacy-app', dependencies: { react: '18.0.0' } },
+    'legacy-app/src/pay.js': "export const url = '/payment/callback';\n",
+    '.parity/project-rules.json': {
+      authRoutePatterns: ['/login', '/signin', '/oauth', '/callback', '/auth/callback', '/sso']
+    }
+  });
+  try {
+    const res = runCli(
+      '.github/skills/migrate-core/scripts/migrate.mjs',
+      ['probe-legacy', '--dir', 'legacy-app', '--json'],
+      { cwd: callbackRepo.dir }
+    );
+    assert.equal(res.status, 0, `probe-legacy failed: ${res.stderr}\n${res.stdout}`);
+    const profile = JSON.parse(res.stdout);
+    assert.equal(profile.authSignals.needsAuth, false);
+    assert.deepEqual(profile.authSignals.mechanisms, ['none']);
+  } finally {
+    callbackRepo.cleanup();
+  }
+});
+
+test('parity.mjs unblock-plan avoids false positives on Unexpected token and :401: stack lines', () => {
+  const repo = initTempGitRepo({
+    '.parity/modules.json': {
+      modules: [
+        { name: 'mod-access-token', layer: 1, summary: 'access token', oldPaths: ['old/a.js'], newPaths: ['src/a.ts'] },
+        { name: 'mod-syntax', layer: 1, summary: 'syntax err', oldPaths: ['old/b.js'], newPaths: ['src/b.ts'] },
+        { name: 'mod-stackline', layer: 1, summary: 'stack line', oldPaths: ['old/c.js'], newPaths: ['src/c.ts'] }
+      ],
+      deprecatedOldFiles: [],
+      ignoredNewFiles: []
+    },
+    '.parity/state.json': {
+      modules: {
+        'mod-access-token': { status: 'BLOCKED', blockReason: 'access token expired while pushing' },
+        'mod-syntax': { status: 'BLOCKED', blockReason: 'SyntaxError: Unexpected token < in JSON' },
+        'mod-stackline': { status: 'BLOCKED', blockReason: 'RangeError: invalid value at src/orders.ts:401:12' }
+      }
+    }
+  });
+  try {
+    const res = runCli(
+      '.github/skills/migrate-core/scripts/parity.mjs',
+      ['unblock-plan', '--json'],
+      { cwd: repo.dir }
+    );
+    assert.equal(res.status, 0, `unblock-plan failed: ${res.stderr}\n${res.stdout}`);
+    const plan = JSON.parse(res.stdout);
+    const envNames = plan.queues.ENV_OR_HOOK_WITH_PATCH.map((m) => m.name);
+    const deepNames = plan.queues.DEEP_LOGIC.map((m) => m.name);
+    assert.ok(envNames.includes('mod-access-token'), `Expected mod-access-token in ENV_OR_HOOK_WITH_PATCH: ${JSON.stringify(envNames)}`);
+    assert.ok(!envNames.includes('mod-syntax'), `Unexpected mod-syntax in ENV_OR_HOOK_WITH_PATCH: ${JSON.stringify(envNames)}`);
+    assert.ok(!envNames.includes('mod-stackline'), `Unexpected mod-stackline in ENV_OR_HOOK_WITH_PATCH: ${JSON.stringify(envNames)}`);
+    assert.ok(deepNames.includes('mod-syntax'), `Expected mod-syntax in DEEP_LOGIC: ${JSON.stringify(deepNames)}`);
+    assert.ok(deepNames.includes('mod-stackline'), `Expected mod-stackline in DEEP_LOGIC: ${JSON.stringify(deepNames)}`);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('scripts/lint-repo.mjs rejects hardcoded personal paths in tracked files', () => {
+  const repo = initTempGitRepo({
+    'src/leak.js': [
+      "export const mac = '/Users/alice/app';",
+      "export const win = 'C:\\\\Users\\\\alice\\\\app';",
+      "export const linux = '/home/alice/app';"
+    ].join('\n') + '\n'
+  });
+  try {
+    const res = runCli('scripts/lint-repo.mjs', [], {
+      cwd: repo.dir,
+      env: { LINT_REPO_ROOT: repo.dir }
+    });
+    assert.equal(res.status, 1, `Expected lint-repo failure, got status=${res.status}\nstdout=${res.stdout}\nstderr=${res.stderr}`);
+    assert.match(res.stderr, /\[personal-path\] src\/leak\.js:1.*\/Users\//);
+    assert.match(res.stderr, /\[personal-path\] src\/leak\.js:2.*C:\\+Users\\/i);
+    assert.match(res.stderr, /\[personal-path\] src\/leak\.js:3.*\/home\//);
+  } finally {
+    repo.cleanup();
+  }
+});

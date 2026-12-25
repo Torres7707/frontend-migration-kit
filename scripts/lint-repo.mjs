@@ -3,9 +3,13 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { REPO_ROOT } from '../tests/helpers/test-env.mjs';
 
+const TARGET_ROOT = process.env.LINT_REPO_ROOT
+  ? path.resolve(process.env.LINT_REPO_ROOT)
+  : REPO_ROOT;
 const MJS_ROOTS = ['.github', 'scripts', 'tests'];
 const NEUTRALITY_SCOPES = ['.github', 'README.md', 'CHANGELOG.md', '.parity', '.vscode'];
 const NEUTRALITY_SKIP = new Set(['tests/p1-17-neutrality.test.mjs', 'scripts/lint-repo.mjs']);
+const PERSONAL_PATH_SKIP = new Set(['scripts/lint-repo.mjs', 'tests/p1-17-neutrality.test.mjs']);
 const NEUTRALITY_DENYLIST = [
   { label: 'SC CLI', re: /SC CLI/i },
   { label: 'VS403463', re: /VS403463/i },
@@ -16,9 +20,14 @@ const NEUTRALITY_DENYLIST = [
   { label: 'company internal', re: /公司内部/ },
   { label: 'your company', re: /你公司/ }
 ];
+const PERSONAL_PATH_RULES = [
+  { label: 'macOS /Users/ path', re: /\/Users\// },
+  { label: 'Windows C:\\Users\\ path', re: /C:\\+Users\\/i },
+  { label: 'Linux /home/ path', re: /\/home\// }
+];
 
 function collectMjsFiles(relDir) {
-  const absDir = path.join(REPO_ROOT, relDir);
+  const absDir = path.join(TARGET_ROOT, relDir);
   if (!fs.existsSync(absDir)) return [];
   const results = [];
   for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
@@ -100,7 +109,7 @@ function stripJsoncComments(input) {
 
 function gitLsFiles(args = []) {
   const out = execFileSync('git', ['ls-files', ...args], {
-    cwd: REPO_ROOT,
+    cwd: TARGET_ROOT,
     encoding: 'utf8'
   });
   return out.split('\n').map((s) => s.trim()).filter(Boolean);
@@ -111,8 +120,8 @@ const errors = [];
 // 1. node --check on every .mjs file under .github/, scripts/, tests/
 const mjsFiles = MJS_ROOTS.flatMap(collectMjsFiles).sort();
 for (const relPath of mjsFiles) {
-  const res = spawnSync(process.execPath, ['--check', path.join(REPO_ROOT, relPath)], {
-    cwd: REPO_ROOT,
+  const res = spawnSync(process.execPath, ['--check', path.join(TARGET_ROOT, relPath)], {
+    cwd: TARGET_ROOT,
     encoding: 'utf8'
   });
   if (res.status !== 0) {
@@ -122,12 +131,12 @@ for (const relPath of mjsFiles) {
 
 // 2. Validate tracked .json files (plus root package.json if not yet staged)
 const jsonFileSet = new Set(gitLsFiles(['*.json']));
-if (fs.existsSync(path.join(REPO_ROOT, 'package.json'))) {
+if (fs.existsSync(path.join(TARGET_ROOT, 'package.json'))) {
   jsonFileSet.add('package.json');
 }
 const jsonFiles = [...jsonFileSet].sort();
 for (const relPath of jsonFiles) {
-  const absPath = path.join(REPO_ROOT, relPath);
+  const absPath = path.join(TARGET_ROOT, relPath);
   if (!fs.existsSync(absPath)) continue;
   const raw = fs.readFileSync(absPath, 'utf8');
   const text = relPath === '.vscode/settings.migration.example.json' ? stripJsoncComments(raw) : raw;
@@ -141,7 +150,7 @@ for (const relPath of jsonFiles) {
 // 3. Open-source neutrality denylist
 const scopedFiles = gitLsFiles(['--', ...NEUTRALITY_SCOPES]).filter((f) => !NEUTRALITY_SKIP.has(f));
 for (const relPath of scopedFiles) {
-  const absPath = path.join(REPO_ROOT, relPath);
+  const absPath = path.join(TARGET_ROOT, relPath);
   if (!fs.existsSync(absPath)) continue;
   const lines = fs.readFileSync(absPath, 'utf8').split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
@@ -163,6 +172,22 @@ for (const relPath of trackedFiles) {
   }
 }
 
+// 5. Reject hardcoded personal filesystem paths in tracked files
+const personalPathFiles = trackedFiles.filter((f) => !PERSONAL_PATH_SKIP.has(f));
+for (const relPath of personalPathFiles) {
+  const absPath = path.join(TARGET_ROOT, relPath);
+  if (!fs.existsSync(absPath)) continue;
+  const lines = fs.readFileSync(absPath, 'utf8').split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    for (const rule of PERSONAL_PATH_RULES) {
+      if (rule.re.test(line)) {
+        errors.push(`[personal-path] ${relPath}:${i + 1} (${rule.label}): ${line.trim()}`);
+      }
+    }
+  }
+}
+
 if (errors.length > 0) {
   console.error(`lint-repo FAILED with ${errors.length} error(s):`);
   for (const e of errors) console.error(`  - ${e}`);
@@ -170,5 +195,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `lint-repo OK: ${mjsFiles.length} .mjs syntax-checked, ${jsonFiles.length} .json validated, ${scopedFiles.length} neutrality-scanned, ${trackedFiles.length} tracked files checked for .env leaks`
+  `lint-repo OK: ${mjsFiles.length} .mjs syntax-checked, ${jsonFiles.length} .json validated, ${scopedFiles.length} neutrality-scanned, ${trackedFiles.length} tracked files checked for .env leaks, ${personalPathFiles.length} checked for personal paths`
 );

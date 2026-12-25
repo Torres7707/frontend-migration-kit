@@ -2861,7 +2861,7 @@ function cmdUnblockPlan(flags) {
     if (
       patchFile ||
       untrackedBackupDir ||
-      /hook|commit-msg|401|403|idp|oidc|sso|auth|token|条件访问|鉴权/i.test(reasonBlob)
+      /hook|commit-msg|(?<![:\d])(?:401|403)(?![:\d])|idp|oidc|sso|auth|(?:auth|access|id|bearer)[ _-]?token|条件访问|鉴权/i.test(reasonBlob)
     ) {
       queues.ENV_OR_HOOK_WITH_PATCH.push(entry);
     } else if (/模块外|out-of-module|jest|vitest|tsc|type|setup|spec\.|test\.|\bF[1-9]\b|单测|类型/i.test(reasonBlob)) {

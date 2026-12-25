@@ -12,6 +12,15 @@ import {
 import { detectStack } from './stack-detect.mjs';
 import { buildDependencyGraph } from './dep-graph.mjs';
 
+const DEFAULT_AUTH_ROUTE_PATTERNS = new Set([
+  '/login',
+  '/signin',
+  '/oauth',
+  '/callback',
+  '/auth/callback',
+  '/sso'
+]);
+
 function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -43,7 +52,7 @@ function loadConfiguredAuthRoutePatterns(explicitPatterns = []) {
     const clean = withSlash.replace(/\/+$/, '');
     if (clean.length <= 1) continue;
     const key = clean.toLowerCase();
-    if (seen.has(key) || key === '/login' || key === '/signin') continue;
+    if (seen.has(key) || DEFAULT_AUTH_ROUTE_PATTERNS.has(key)) continue;
     seen.add(key);
     normalized.push(clean);
   }
@@ -66,10 +75,10 @@ export function scanLegacySignals(absLegacy, srcRoot, opts = {}) {
   const oauthSsoRe =
     extraAuthBodies.length > 0
       ? new RegExp(
-          `\\/oauth|\\/sso\\b|oidc|keycloak|saml|\\/(?:${extraAuthBodies.join('|')})(?=[/'"\`?\\s]|$)`,
+          `\\/oauth|\\/sso\\b|msal|oidc|keycloak|saml|\\/(?:${extraAuthBodies.join('|')})(?=[/'"\`?\\s]|$)`,
           'i'
         )
-      : /\/oauth|\/sso\b|oidc|keycloak|saml/i;
+      : /\/oauth|\/sso\b|msal|oidc|keycloak|saml/i;
 
   for (const f of files) {
     let code = '';
