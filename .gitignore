@@ -1,0 +1,17 @@
+node_modules/
+.DS_Store
+
+# 忽略临时过程与本地登录态文件，保留总结报告、留痕日志、迁移蓝图与豁免白名单
+.migrate/tmp-*
+.migrate/dependency-dag.json
+.parity/*-audit.md
+.parity/*-diagnosis.md
+.parity/*-recheck.md
+.parity/tmp-*
+.parity/snapshots/
+.parity/diagnosis/
+.parity/quarantine/
+.parity/har/
+.parity/golden/
+.parity/auth.json
+.parity/auth-session.json

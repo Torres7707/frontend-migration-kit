@@ -1,0 +1,13 @@
+{
+  // 提升 Agent 单轮最大工具调用步数，防止复杂模块半途停顿
+  "chat.agent.maxRequests": 100,
+
+  // 仅自动放行本地迁移/对账脚本、类型检查、定向单测、构建与本地 commit，切勿放行 git push / reset / rm
+  "github.copilot.chat.agent.terminal.allowList": {
+    "/^node \\.github\\/skills\\/migrate-core\\/scripts\\/(migrate|parity)\\.mjs\\b/": true,
+    "npx tsc --noEmit": true,
+    "npm run build": true,
+    "/^npx (vitest (run|related)|jest|web-test-runner|wtr)\\b/": true,
+    "/^git (status|diff|log|add|commit)\\b/": true
+  }
+}

@@ -1,0 +1,11 @@
+# 双源驱动前端升级重构全局铁律
+
+本项目使用 `frontend-migration-kit`（`.github/skills/migrate-core/`），遵循核心公式：**`目标新项目 = 架构与写法(标杆新项目) × 100% 业务逻辑(老项目)`**。
+
+## 六条红线
+1. **只读保护**：`../legacy-ref/**`、标杆新项目目录、`.parity/golden/**`、`.parity/har/**` 严格只读；严禁读取或记录任何 `.env*` 明文密钥或密码。
+2. **架构跟标杆，行为跟老项目**：代码风格、基类继承、私有组件标签、状态/HTTP 封装与单测写法严格遵循 `.migrate/exemplar-profile.json` 与标杆 Golden 样板；除非登记在 `.parity/allowed-diffs.md`，所有条件分支、默认值、接口 URL/query/body 字段和提示文案必须 1:1 还原老项目，**严禁质疑老代码是否为历史 Bug**。
+3. **波次与门禁驱动**：前置探测、蓝图与迁移通过 `node .github/skills/migrate-core/scripts/migrate.mjs` 驱动；行为对账、修复、复审、清障与黑盒终检通过 `node .github/skills/migrate-core/scripts/parity.mjs` 驱动，强制通过「老文件 100% 归属」「疑点 ID 100% 核销」「独立裁判二轮交叉复审」。
+4. **多栈单测同步（防连坐）**：按目标新项目单测框架（`@web/test-runner` / `Vitest` / `Jest`）同步编写定向关联单测，严禁引入未安装依赖、严禁 `skip` 或弱化断言、严禁因全库无关历史红灯阻塞健康模块。
+5. **原子本地提交与合规门禁**：坚持「1 模块 = 1 笔显式 `git add` 本地 commit」，自适应仓库最近提交规范，严禁 `git add .`、严禁 `--no-verify`、严禁 `git push`；遇外部 `commit-msg` hook / SSO 鉴权失效立即 `quarantine --auth-blocked` 熔断停机。
+6. **隔离备份与零侵入 Playwright**：失败改动通过 `parity.mjs quarantine` 无损备份 `.patch` 与新增文件后回滚保绿；Playwright 黑盒对拍一律运行在仓库外 `../parity-e2e`（`PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`），绝不修改业务仓库 `package.json`。
