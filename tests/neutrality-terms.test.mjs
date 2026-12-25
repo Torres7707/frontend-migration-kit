@@ -10,6 +10,7 @@ import {
   TERMS_FILE_BASENAMES,
   collectInternalNameCandidates,
   forEachFileLine,
+  formatTermsPathForDisplay,
   isInsideOrEqual,
   isTermsFilePath,
   normalizeRelPath
@@ -198,6 +199,60 @@ test('再次探测只做并集：保留手动添加条目，不重复，不加�
     repo.cleanup();
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('非 --json 模式：stdout 与 stderr 都不含清单目录的本机绝对路径，但仍给条目与编辑指引', () => {
+  const { repo, home } = withLegacyRepo();
+  try {
+    const res = runCli(MIGRATE, ['probe-legacy', '--dir', 'legacy-app'], {
+      cwd: repo.dir,
+      env: probeEnv(home)
+    });
+    assert.equal(res.status, 0, 'probe-legacy failed: ' + res.stderr + res.stdout);
+
+    const terms = readTerms(home) || [];
+    assert.ok(terms.length > 0, '需要先有清单条目');
+
+    // 绝对路径不得出现在任何终端输出里
+    assert.ok(!res.stdout.includes(home), 'stdout 不得包含清单目录绝对路径: ' + res.stdout);
+    assert.ok(!res.stderr.includes(home), 'stderr 不得包含清单目录绝对路径: ' + res.stderr);
+    assert.ok(
+      !res.stderr.includes(path.join(home, TERMS_FILE)),
+      'stderr 不得包含清单文件绝对路径: ' + res.stderr
+    );
+    assert.ok(
+      !res.stderr.includes(path.join(home, STATE_FILE)),
+      'stderr 不得包含 state 文件绝对路径: ' + res.stderr
+    );
+
+    // 但必须给出文件名、本机仓库之外说明、条目本身与手动增删指引
+    assert.ok(res.stderr.includes(TERMS_FILE), 'stderr 必须给出清单文件名: ' + res.stderr);
+    assert.match(res.stderr, /本机、仓库之外/, 'stderr 必须说明清单在本机、仓库之外: ' + res.stderr);
+    for (const term of terms) {
+      assert.ok(res.stderr.includes(term), 'stderr 必须打印清单条目: ' + term);
+    }
+    assert.match(res.stderr, /可随时手动编辑该文件增删条目/, 'stderr 必须保留手动增删指引: ' + res.stderr);
+  } finally {
+    repo.cleanup();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('清单路径展示形式：主目录下缩写为 ~，否则只给文件名（纯函数，不写任何文件）', () => {
+  const homeDir = os.homedir();
+  const under = path.join(homeDir, '.frontend-migration-kit', TERMS_FILE);
+  assert.equal(
+    formatTermsPathForDisplay(under),
+    '~' + path.sep + '.frontend-migration-kit' + path.sep + TERMS_FILE,
+    '位于主目录下时必须缩写为 ~/...'
+  );
+  assert.equal(formatTermsPathForDisplay(path.join(homeDir, TERMS_FILE)), '~' + path.sep + TERMS_FILE);
+
+  // 仓库之外、且不在主目录下：只给文件名，绝不给绝对路径
+  const outside = path.join(path.sep, 'nonexistent-fmk-display-root', 'sub', TERMS_FILE);
+  assert.equal(formatTermsPathForDisplay(outside), TERMS_FILE, '主目录之外只给文件名');
+  assert.ok(!formatTermsPathForDisplay(outside).includes(path.sep + 'nonexistent-fmk-display-root'));
+  assert.equal(formatTermsPathForDisplay(''), '');
 });
 
 test('通用词、过短词与纯数字不会进入清单', () => {
@@ -626,6 +681,85 @@ test('覆盖目录落在外部 --dir 业务仓库内：探测直接失败，绝�
   }
 });
 
+test('清单目录落在与探测无关的第三方 git 仓库内：探测直接失败，绝不写入任何文件', () => {
+  // 反例：清单目录自身所属的仓库与工具仓库、CWD、被探测目录都无关。
+  // 只从 TOOL_REPO_ROOT / CWD / probeDirs 收集 git 根的实现会漏掉这一类，必须靠 home 自身兜底判定。
+  for (const mode of ['root', 'untracked-subdir']) {
+    const { repo } = withLegacyRepo();
+    const third = initTempGitRepo({ 'src/other.js': 'export const other = 1;\n' });
+    const homeInThird =
+      mode === 'root' ? third.dir : path.join(third.dir, 'untracked', 'terms-home');
+    try {
+      if (mode === 'untracked-subdir') {
+        fs.mkdirSync(path.dirname(homeInThird), { recursive: true });
+      }
+      const before = snapshotDir(third.dir);
+      const res = runCli(MIGRATE, ['probe-legacy', '--dir', 'legacy-app'], {
+        cwd: repo.dir,
+        env: probeEnv(homeInThird)
+      });
+      assert.notEqual(res.status, 0, mode + '：第三方仓库内清单目录必须失败: ' + res.stdout + res.stderr);
+      assert.match(res.stderr, /git 仓库工作树内/, mode + '：必须给出明确中文提示: ' + res.stderr);
+
+      assert.equal(
+        fs.existsSync(path.join(homeInThird, TERMS_FILE)),
+        false,
+        mode + '：绝不能写入第三方仓库的清单文件'
+      );
+      assert.equal(
+        fs.existsSync(path.join(homeInThird, STATE_FILE)),
+        false,
+        mode + '：绝不能写入第三方仓库的 state 文件'
+      );
+      if (mode === 'untracked-subdir') {
+        assert.equal(fs.existsSync(homeInThird), false, mode + '：绝不能创建第三方仓库内的清单目录');
+      }
+
+      const after = snapshotDir(third.dir);
+      assert.deepEqual(
+        [...after.keys()].sort(),
+        [...before.keys()].sort(),
+        mode + '：失败时不得在第三方仓库新增或删除文件'
+      );
+      for (const [rel, content] of before) {
+        assert.equal(after.get(rel), content, mode + '：失败时不得改写第三方仓库文件: ' + rel);
+      }
+
+      const status = gitIn(third.dir, ['status', '--porcelain', '-uall']);
+      assert.equal(status.trim(), '', mode + '：第三方仓库工作树必须保持干净: ' + status);
+    } finally {
+      third.cleanup();
+      repo.cleanup();
+    }
+  }
+});
+
+test('清单目录落在第三方仓库内且 git 可执行文件缺失：兜底判定同样拒绝，绝不写入任何文件', () => {
+  const { repo } = withLegacyRepo();
+  const third = initTempGitRepo({ 'src/other.js': 'export const other = 1;\n' });
+  const homeInThird = path.join(third.dir, 'untracked', 'terms-home');
+  const emptyBin = fs.mkdtempSync(path.join(os.tmpdir(), 'fmk-empty-bin-'));
+  try {
+    fs.mkdirSync(path.dirname(homeInThird), { recursive: true });
+    const before = snapshotDir(third.dir);
+    const res = runCli(MIGRATE, ['probe-legacy', '--dir', 'legacy-app'], {
+      cwd: repo.dir,
+      env: { ...probeEnv(homeInThird), PATH: emptyBin }
+    });
+    assert.notEqual(res.status, 0, 'git 不可用时第三方仓库内清单目录必须失败: ' + res.stdout + res.stderr);
+    assert.match(res.stderr, /git 仓库工作树内/, '必须给出明确中文提示: ' + res.stderr);
+    assert.equal(fs.existsSync(homeInThird), false, '绝不能创建第三方仓库内的清单目录');
+    assert.equal(fs.existsSync(path.join(third.dir, TERMS_FILE)), false, '绝不能写入清单文件');
+
+    const after = snapshotDir(third.dir);
+    assert.deepEqual([...after.keys()].sort(), [...before.keys()].sort(), '失败时不得新增或删除文件');
+  } finally {
+    fs.rmSync(emptyBin, { recursive: true, force: true });
+    third.cleanup();
+    repo.cleanup();
+  }
+});
+
 test('symlink 指向仓库内：探测直接失败，绝不写入任何文件', () => {
   const { repo, home } = withLegacyRepo();
   const linkDir = path.join(repo.dir, 'link-terms');
@@ -773,6 +907,54 @@ test('带引号 / 换行 / 重命名的特殊文件名无法绕过守卫', () =>
   }
 });
 
+test('历史/手动备份目录里已含清单文件：restore-patch 拒绝并给出移出备份目录的指引', () => {
+  const repo = initTempGitRepo({ 'src/m.ts': 'export const m = 1;\n' });
+  const home = makeHome();
+  try {
+    writeParityBase(repo.dir, [
+      { name: 'mod-m', layer: 1, summary: 'm', oldPaths: ['old/m.js'], newPaths: ['src/m.ts'] }
+    ]);
+    gitIn(repo.dir, ['add', '-A']);
+    gitIn(repo.dir, ['commit', '-q', '--no-verify', '-m', 'chore: init parity']);
+
+    // 工作区本身干净，清单文件只存在于历史/手动备份目录里
+    const quarantine = path.join(repo.dir, '.parity/quarantine');
+    fs.mkdirSync(path.join(quarantine, 'mod-m-untracked/src'), { recursive: true });
+    fs.writeFileSync(path.join(quarantine, 'mod-m-untracked/src/extra.ts'), 'export const extra = 1;\n', 'utf8');
+    fs.writeFileSync(
+      path.join(quarantine, 'mod-m-untracked', TERMS_FILE),
+      JSON.stringify(['fictitiouscorp']) + '\n',
+      'utf8'
+    );
+
+    const res = runCli(PARITY, ['restore-patch', 'mod-m'], { cwd: repo.dir, env: probeEnv(home) });
+    assert.notEqual(res.status, 0, '备份目录含清单文件时必须拒绝: ' + res.stdout + res.stderr);
+    assert.match(res.stderr, /清单文件不得提交/, '必须给出明确中文提示: ' + res.stderr);
+    assert.match(res.stderr, /从备份目录中移出/, '必须给出可操作指引: ' + res.stderr);
+    assert.match(res.stderr, /不要再放回工作区/, '指引必须说明不要放回工作区: ' + res.stderr);
+    assert.equal(
+      fs.existsSync(path.join(repo.dir, TERMS_FILE)),
+      false,
+      '绝不能把清单文件复制回工作区'
+    );
+    assert.equal(
+      fs.existsSync(path.join(repo.dir, 'src/extra.ts')),
+      false,
+      '拒绝时不得复制任何备份文件'
+    );
+
+    // 按指引把清单文件移出备份目录后，恢复恢复正常
+    fs.rmSync(path.join(quarantine, 'mod-m-untracked', TERMS_FILE), { force: true });
+    const ok = runCli(PARITY, ['restore-patch', 'mod-m'], { cwd: repo.dir, env: probeEnv(home) });
+    assert.equal(ok.status, 0, '移出清单文件后应恢复: ' + ok.stderr + ok.stdout);
+    assert.equal(fs.existsSync(path.join(repo.dir, 'src/extra.ts')), true);
+    assert.equal(fs.existsSync(path.join(repo.dir, TERMS_FILE)), false, '恢复后工作区仍不得有清单文件');
+  } finally {
+    repo.cleanup();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('restore-patch 恢复补丁或复制备份前先跑守卫，命中即拒绝', () => {
   const repo = initTempGitRepo({ 'src/m.ts': 'export const m = 1;\n' });
   const home = makeHome();
@@ -797,6 +979,11 @@ test('restore-patch 恢复补丁或复制备份前先跑守卫，命中即拒绝
     const blocked = runCli(PARITY, ['restore-patch', 'mod-m'], { cwd: repo.dir, env: probeEnv(home) });
     assert.notEqual(blocked.status, 0, 'restore-patch 必须拒绝: ' + blocked.stdout + blocked.stderr);
     assert.match(blocked.stderr, /清单文件不得提交/, '必须给出明确中文提示: ' + blocked.stderr);
+    assert.match(
+      blocked.stderr,
+      /从备份目录中移出/,
+      '被守卫拒绝时必须给出可操作指引: ' + blocked.stderr
+    );
     assert.equal(fs.readFileSync(path.join(repo.dir, 'src/m.ts'), 'utf8'), 'export const m = 1;\n', '补丁不得被应用');
     assert.equal(fs.existsSync(path.join(repo.dir, 'src/extra.ts')), false, '备份不得被复制');
 

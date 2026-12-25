@@ -266,25 +266,41 @@ export function collectGitWorktreeRoots(probeDirs = []) {
 
 /**
  * 生成前强制校验：清单目录（symlink 解析后的真实路径）一旦落在任何 git 工作树内
- * （工具仓库、当前项目、每个被探测项目及其 worktree），直接失败，绝不写入。
+ * （工具仓库、当前项目、每个被探测项目及其 worktree，以及清单目录自身所属的仓库），
+ * 直接失败，绝不写入。
  */
 export function assertNeutralityHomeOutsideGitWorktrees(home, probeDirs = []) {
   const homeReal = resolveRealPath(home);
+  const reject = (root) => {
+    const err = new Error(
+      '内部名称清单目录位于 git 仓库工作树内（' +
+        homeReal +
+        ' 属于 ' +
+        root +
+        '），为保证清单永不上传，已拒绝生成。请把 ' +
+        NEUTRALITY_HOME_ENV +
+        ' 指向任何 git 仓库之外的目录。'
+    );
+    err.exitCode = 2;
+    throw err;
+  };
+
   for (const root of collectGitWorktreeRoots(probeDirs)) {
-    if (isInsideOrEqual(homeReal, root)) {
-      const err = new Error(
-        '内部名称清单目录位于 git 仓库工作树内（' +
-          homeReal +
-          ' 属于 ' +
-          root +
-          '），为保证清单永不上传，已拒绝生成。请把 ' +
-          NEUTRALITY_HOME_ENV +
-          ' 指向任何 git 仓库之外的目录。'
-      );
-      err.exitCode = 2;
-      throw err;
-    }
+    if (isInsideOrEqual(homeReal, root)) reject(root);
   }
+
+  // 兜底判定：清单目录自身所属的 git 工作树。
+  // collectGitWorktreeRoots 只覆盖工具仓库 / CWD / 被探测目录，清单目录若落在
+  // 与它们都无关的第三方仓库内就是盲区。这里对 home 自身（含 symlink 解析后的真实路径）
+  // 直接用文件系统向上找 .git（目录或 worktree 指针文件），完全不依赖 git 可执行文件，
+  // 因此 git 不可用或报错时这条兜底同样生效。
+  for (const candidate of new Set([path.resolve(home), homeReal])) {
+    const walked = findGitWorktreeRootByWalk(candidate);
+    if (!walked) continue;
+    const walkedReal = resolveRealPath(walked);
+    if (isInsideOrEqual(homeReal, walkedReal)) reject(walkedReal);
+  }
+
   return homeReal;
 }
 
@@ -888,6 +904,25 @@ export function generateLocalNeutralityTerms({ projectDirs = [], stacks = [], cw
   };
 }
 
+/** 目标路径（symlink 解析后）是否位于使用者主目录之下 */
+export function isInsideUserHome(target) {
+  return isInsideOrEqual(resolveRealPath(target), resolveRealPath(os.homedir()));
+}
+
+/**
+ * 清单路径的展示形式：终端里绝不打印本机绝对路径。
+ * 位于使用者主目录下时缩写为 ~/...；否则只给文件名，由调用方补「本机、仓库之外」的说明。
+ */
+export function formatTermsPathForDisplay(termsPath) {
+  const raw = String(termsPath || '');
+  const fileName = path.basename(raw);
+  if (!fileName) return '';
+  const dir = path.dirname(raw);
+  if (!isInsideUserHome(dir)) return fileName;
+  const rel = path.relative(resolveRealPath(os.homedir()), resolveRealPath(dir));
+  return '~' + path.sep + (rel ? rel + path.sep : '') + fileName;
+}
+
 export function reportNeutralityTermsGeneration(result, { quiet = false } = {}) {
   if (!result) return;
   if (quiet) {
@@ -901,7 +936,21 @@ export function reportNeutralityTermsGeneration(result, { quiet = false } = {}) 
     );
     return;
   }
-  console.error('🧾 本地内部名称清单：' + result.termsPath);
+  // 人工模式：只给缩写路径或文件名，stderr 里不出现本机绝对路径
+  const display = formatTermsPathForDisplay(result.termsPath);
+  if (isInsideUserHome(path.dirname(String(result.termsPath || '')))) {
+    console.error('🧾 本地内部名称清单：' + display);
+  } else {
+    console.error(
+      '🧾 本地内部名称清单：' +
+        display +
+        '（目录在本机、仓库之外；未打印绝对路径，默认位于 <homedir>/' +
+        NEUTRALITY_HOME_DIRNAME +
+        '，可用 ' +
+        NEUTRALITY_HOME_ENV +
+        ' 指定）'
+    );
+  }
   console.error(
     '   新增 ' +
       result.added.length +
