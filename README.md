@@ -170,11 +170,16 @@ dist/
 .parity/golden/
 .parity/auth.json
 .parity/auth-session.json
+.neutrality-terms.local.json
+neutrality-terms.json
+neutrality-terms.state.json
 EOF
 
 # 3) 提交套件（本套件严禁 git add . / git add -A，请显式列文件）
 #    .parity/allowed-diffs.example.md 是白名单差异模板，建议一并入库
+#    显式 git add 之后、git commit 之前必须先跑清单守卫 guard-commit
 git add .gitignore .github .vscode .parity/allowed-diffs.example.md
+node .github/skills/migrate-core/scripts/migrate.mjs guard-commit
 git commit -m 'chore: install frontend-migration-kit skills'
 ```
 
@@ -188,6 +193,7 @@ git commit -m 'chore: install frontend-migration-kit skills'
 - 还有 `?? .parity/allowed-diffs.example.md` → 第 3 步的 `git add` 漏了它，补上后重跑。
 - 还有 `?? node_modules/...`、`?? dist/...` → `.gitignore` 没写或没生效。
 - 探测跑完之后还会多出 `?? .migrate/exemplar-playbook.md`、`?? .migrate/legacy-summary.md`、`?? .migrate/migration-blueprint.md`（三份探测与蓝图报告）→ 这三份建议一并提交，便于团队交接；不提交也不影响工具运行。
+- `guard-commit` 退出码 `2`（命中内部名称清单文件）→ 立即执行 `git reset HEAD -- <清单文件>` 移除并**停止本次提交**；退出码 `3`（守卫自身失败，如 git 不可用）按 fail-closed 同样停止提交。
 
 **别忘了把单测范围限定到业务源码**（已验证的坑）：套件自带的 `.github/skills/migrate-core/scripts/parity-e2e.spec.ts` 会被测试框架扫到，它依赖业务项目没装的 `@playwright/test`，整个测试套件直接变红：
 
@@ -218,23 +224,42 @@ node .github/skills/migrate-core/scripts/migrate.mjs probe-legacy --dir ../legac
 node .github/skills/migrate-core/scripts/migrate.mjs plan --mode strict-parity --strategy auto
 ```
 
-**应该看到**（真实输出节选，三条命令都在本次走查里跑过）：
+**应该看到**（真实输出节选）：`probe-exemplar` / `probe-legacy` 会先往 **`stderr`** 输出本机内部名称清单提示（出现在 `✅ ...` 的 `stdout` 之前），随后再往 **`stdout`** 输出探测结果。以下 `stderr` 节选自临时目录中同名最小 `shop-app` / `legacy-ref` 实测，`stdout` 节选自 6 模块走查：
 
 ```text
+# probe-exemplar --dir .（stderr 在前，stdout 在后）
+🧾 本地内部名称清单：~/.frontend-migration-kit/neutrality-terms.json
+   新增 1 条，当前共 1 条（仅保存在本机、仓库之外，绝不上传）
+   条目（仅显示在本机终端，请勿复制到任何提交、报告或日志）：
+     - shop-app
+   可随时手动编辑该文件增删条目；再次探测只做并集，不会覆盖或恢复你删除的条目。
 ✅ 标杆新项目探测完成 -> .migrate/exemplar-profile.json & .migrate/exemplar-playbook.md
    技术栈: react | 构建: vite | 单测: vitest | 标签前缀: 无
+
+# probe-legacy --dir ../legacy-ref（与标杆同名时新增 0 条，不打印条目列表；不同名时如 legacy-shop-app 会打印新增条目）
+🧾 本地内部名称清单：~/.frontend-migration-kit/neutrality-terms.json
+   新增 0 条，当前共 1 条（仅保存在本机、仓库之外，绝不上传）
+   可随时手动编辑该文件增删条目；再次探测只做并集，不会覆盖或恢复你删除的条目。
 ✅ 老项目探测与依赖 DAG 生成完成 -> .migrate/legacy-profile.json & .migrate/legacy-summary.md
    技术栈: react | 文件: 6 | 模块: 6 | 循环依赖: 0
+
+# plan --mode strict-parity --strategy auto
 ✅ 双源迁移蓝图已生成 -> .migrate/migration-blueprint.md
    路线: react -> react | 策略: parallel-branch | 波次模块: 6 | 风险老包: 5
 ```
+
+清单 `stderr` 提示分两种模式（**不要混淆**）：
+
+- **不带 `--json` 的人工模式**（本步骤使用的模式）**不是**只报数量：清单位于主目录下时打印缩写路径（`~/.frontend-migration-kit/neutrality-terms.json`）；若 `FMK_NEUTRALITY_HOME` 指向主目录之外（且在所有 git 仓库之外），首行仅打印文件名与说明（`🧾 本地内部名称清单：neutrality-terms.json（目录在本机、仓库之外；未打印绝对路径，默认位于 <homedir>/.frontend-migration-kit，可用 FMK_NEUTRALITY_HOME 指定）`），不打印绝对路径。首次生成或有新增条目时会打印条目清单及「请勿复制到任何提交、报告或日志」提示，以及手动编辑指引；再次探测若新增 `0` 条则不打印条目列表。
+- **带 `--json` 的模式**才只报数量，不打印条目与路径（同样走 `stderr`）：`🧾 本地内部名称清单已更新（新增 N 条，共 M 条，仅保存在本机、仓库之外）`。
 
 **看到别的说明**：
 
 - `❌ 未找到标杆新项目目录: ../exemplar-app` / `❌ 未找到老项目目录: ../nope` → `--dir` 指向的目录不存在，检查路径（已验证）。没有独立标杆时把第一条命令换成 `probe-exemplar --dir .`，用目标新项目自己当标杆。
 - `技术栈: vanilla | 文件: 0 | 模块: 0` → 目录存在但里面没有源码，`--dir` 指错层级了。老项目**推荐指到仓库根** `../legacy-ref`（能读到 `package.json`，技术栈识别正确）；指到 `../legacy-ref/src` 也能探测成功，但读不到 `package.json`，技术栈会退化成 `vanilla`（已验证）。
+- `FMK_NEUTRALITY_HOME` 指向任何 git 仓库工作树内（含 symlink 解析后的真实路径）→ 探测以退出码 `2` 直接失败且不创建目录、不写入任何文件（报错：`❌ 内部名称清单目录位于 git 仓库工作树内（...），为保证清单永不上传，已拒绝生成。请把 FMK_NEUTRALITY_HOME 指向任何 git 仓库之外的目录。`），请将该环境变量改到所有 git 仓库之外后重试。
 - `.migrate/exemplar-playbook.md` 里写「未自动匹配到样板文件」→ 标杆是空骨架，见步骤 1 的说明。
-- 上面「应该看到」的输出节选来自本次走查的 `--dir .`（目标新项目自身当标杆）；**用 `../exemplar-app` 这个推荐姿势未在本次验证**。
+- 上面「应该看到」的输出节选来自 `--dir .`（目标新项目自身当标杆）；**用 `../exemplar-app` 这个推荐姿势未在本次验证**。
 
 打开 `.migrate/migration-blueprint.md`：**蓝图里列出的高风险老包（`riskyLegacyPackages`）需要你一次性拍板**——换成什么新包、还是保留。工具不会替你决定。
 
@@ -253,6 +278,7 @@ npx vitest run
 npm run build
 
 git add package.json package-lock.json tsconfig.json vite.config.ts index.html src
+node .github/skills/migrate-core/scripts/migrate.mjs guard-commit
 git commit -m 'chore: bootstrap new stack skeleton'
 
 node .github/skills/migrate-core/scripts/migrate.mjs bootstrap-done
@@ -276,6 +302,7 @@ node .github/skills/migrate-core/scripts/migrate.mjs bootstrap-done
 （退出码 2）→ 底座没提交干净：把改动和新增文件显式 `git add` + commit 后重跑；`dist/` 忘了忽略就先补 `.gitignore`。
 
 - 底座实在搭不起来：`node .github/skills/migrate-core/scripts/migrate.mjs bootstrap-fail --reason '<原因>'` 登记为 `BOOTSTRAP_BLOCKED`，别硬撑。
+- `guard-commit` 退出码 `2`（命中清单文件）→ 执行 `git reset HEAD -- <清单文件>` 移除并停止提交；退出码 `3`（守卫自身失败，如 git 不可用）同样停止提交。
 
 ### 步骤 5：迁移第一个模块
 
@@ -299,7 +326,8 @@ node .github/skills/migrate-core/scripts/migrate.mjs start-migrate constants-api
 node .github/skills/migrate-core/scripts/migrate.mjs codemod constants-api
 
 # —— 这一段由 AI 写代码：对照 ../legacy-ref 的老实现 + 标杆写法，写新代码和单测 ——
-# 写完显式 git add + 本地 commit，然后：
+# 写完显式 git add <改动文件...> -> 先跑 guard-commit（退出码 2 则 git reset HEAD -- <清单文件> 移除并停止提交；退出码 3 同样停止提交）-> 本地 commit，然后：
+node .github/skills/migrate-core/scripts/migrate.mjs guard-commit
 node .github/skills/migrate-core/scripts/migrate.mjs mark-migrated constants-api
 ```
 
@@ -357,7 +385,10 @@ node .github/skills/migrate-core/scripts/parity.mjs diagnose utils-request --inp
 node .github/skills/migrate-core/scripts/parity.mjs verify-diagnosis utils-request
 # 4) 进入修复
 node .github/skills/migrate-core/scripts/parity.mjs start-fix utils-request
-# 5) AI 按老分支 1:1 修复 + 补单测 + 显式 git add + 本地 commit，然后跑定向单测留回执
+# 5) AI 按老分支 1:1 修复 + 补单测 + 显式 git add <改动文件...>
+#    -> git commit 前先跑清单守卫（退出码 2 则 git reset HEAD -- <清单文件> 移除并停止提交；退出码 3 同样停止提交）
+#    -> 通过后再本地 commit，然后跑定向单测留回执
+node .github/skills/migrate-core/scripts/migrate.mjs guard-commit
 node .github/skills/migrate-core/scripts/parity.mjs run-tests utils-request --cmd 'npx vitest related --run src/utils/request.tsx src/utils/request.test.ts'
 node .github/skills/migrate-core/scripts/parity.mjs mark-fixed utils-request
 ```
@@ -488,7 +519,7 @@ sh: webpack-dev-server: command not found
 
 #### 本文档的验证状态
 
-**已验证**（真实跑过）：两个 CLI 的子命令清单与下列子命令的用法；`migrate.mjs` 的 `probe-exemplar` / `probe-legacy` / `plan` / `status` / `wave-next` / `start-migrate` / `codemod` / `mark-migrated` / `bootstrap-done` / `report`；`parity.mjs` 的 `init` / `verify-map`（含 `--strict-new`）/ `next` / `status` / `audit` / `diagnose` / `verify-diagnosis` / `start-fix` / `mark-fixed` / `recheck` / `run-tests` / `mark-verified` / `reopen` / `dirty-check` / `report` / `unblock-plan` / `preflight` / `e2e-init` / `e2e-run`（只验证到「老服务起不来 → 退出码 4」）。示例规模：6 个模块全部迁完并封板。
+**已验证**（真实跑过）：两个 CLI 的子命令清单与下列子命令的用法；`migrate.mjs` 的 `probe-exemplar` / `probe-legacy` / `plan` / `status` / `wave-next` / `start-migrate` / `codemod` / `mark-migrated` / `bootstrap-done` / `guard-commit`（干净工作区通过、`--json`、暂存与工作区拦截退出码 `2`、git 不可用 fail-closed 退出码 `3`）/ `report`，以及 `probe-exemplar` / `probe-legacy` 的内部名称清单 `stderr` 提示（人工模式主目录与 `FMK_NEUTRALITY_HOME` 位于主目录外、`--json` 模式、同名新增 `0` 条 / 不同名新增 `1` 条，以及 `FMK_NEUTRALITY_HOME` 指向仓库内退出码 `2` 拦截）；`parity.mjs` 的 `init` / `verify-map`（含 `--strict-new`）/ `next` / `status` / `audit` / `diagnose` / `verify-diagnosis` / `start-fix` / `mark-fixed` / `recheck` / `run-tests` / `mark-verified` / `reopen` / `dirty-check` / `report` / `unblock-plan` / `preflight` / `e2e-init` / `e2e-run`（只验证到「老服务起不来 → 退出码 4」）。示例规模：6 个模块全部迁完并封板。
 
 **未在本次验证**（不要当成本文已经替你验过）：
 
@@ -541,8 +572,12 @@ dist/
 .parity/golden/
 .parity/auth.json
 .parity/auth-session.json
+.neutrality-terms.local.json
+neutrality-terms.json
+neutrality-terms.state.json
 EOF
 git add .gitignore .github .vscode .parity/allowed-diffs.example.md
+node .github/skills/migrate-core/scripts/migrate.mjs guard-commit
 git commit -m 'chore: install frontend-migration-kit skills'
 ```
 
@@ -554,14 +589,22 @@ $ node .github/skills/migrate-core/scripts/migrate.mjs wave-next --json
   "message": "尚未探测标杆新项目，请先运行 /migrate-probe-exemplar 或 migrate.mjs probe-exemplar --dir <标杆目录>。" }
 ```
 
-探测与蓝图（三条都跑完，`wave-next` 才会往下走）：
+探测与蓝图（三条都跑完，`wave-next` 才会往下走；不带 `--json` 的人工模式下，两条探测命令会先向 `stderr` 输出本机内部名称清单提示与条目，`--json` 模式才只报数量，详见步骤 3）：
 
 ```text
 $ node .github/skills/migrate-core/scripts/migrate.mjs probe-exemplar --dir .
+🧾 本地内部名称清单：~/.frontend-migration-kit/neutrality-terms.json
+   新增 1 条，当前共 1 条（仅保存在本机、仓库之外，绝不上传）
+   条目（仅显示在本机终端，请勿复制到任何提交、报告或日志）：
+     - shop-app
+   可随时手动编辑该文件增删条目；再次探测只做并集，不会覆盖或恢复你删除的条目。
 ✅ 标杆新项目探测完成 -> .migrate/exemplar-profile.json & .migrate/exemplar-playbook.md
    技术栈: react | 构建: vite | 单测: vitest | 标签前缀: 无
 
 $ node .github/skills/migrate-core/scripts/migrate.mjs probe-legacy --dir ../legacy-ref
+🧾 本地内部名称清单：~/.frontend-migration-kit/neutrality-terms.json
+   新增 0 条，当前共 1 条（仅保存在本机、仓库之外，绝不上传）
+   可随时手动编辑该文件增删条目；再次探测只做并集，不会覆盖或恢复你删除的条目。
 ✅ 老项目探测与依赖 DAG 生成完成 -> .migrate/legacy-profile.json & .migrate/legacy-summary.md
    技术栈: react | 文件: 6 | 模块: 6 | 循环依赖: 0
 
@@ -700,6 +743,7 @@ $ node .github/skills/migrate-core/scripts/parity.mjs report
 | `e2e-run` 退出码 4（`SERVER_FAILED`） | 老 / 新服务没起来（常见于老分支需要旧版 Node） | 手动启动服务后加 `--reuse-running` 重试 |
 | 重复执行 `parity.mjs init` | 会重写 `.parity/config.json`，分叉基线被重置为 100% 全量对比 | 已有 `.parity/` 的项目不要重复 `init`；要收编第一轮成果用 `adopt` 或 `init --round1-fixed` |
 | `audit` 报告里没有你明知道的差异 | AST 只看分支 / API / 副作用 / 事件，纯配置与常量类差异抓不到 | 在修复与复审阶段读 `git diff` 对照老分支手工核 |
+| `guard-commit` 退出码 `2` 或 `3` | `2`：内部名称清单文件（`.neutrality-terms.local.json`、`neutrality-terms.json`、`neutrality-terms.state.json`）进入暂存区、工作区或已被跟踪；`3`：git 不可用或执行失败，守卫按 fail-closed 拒绝放行 | 退出码 `2`：立即 `git reset HEAD -- <清单文件>` 移除并清理/移出仓库，停止本次提交；退出码 `3`：同样停止提交，修复 git 环境后重跑 `guard-commit` |
 
 ---
 
@@ -800,7 +844,7 @@ git -C <old-repo> worktree add <abs-legacy-ref> <老项目分支名>
 | `.github/skills/migrate-core/scripts/migrate.mjs` | 双源探测、蓝图生成、Codemod 与 Wave 0→4 调度 CLI |
 | `.github/skills/migrate-core/scripts/parity.mjs` | 多栈 AST 对账、状态机、清障、Preflight 与一键 Playwright `e2e-run` CLI |
 | `.github/skills/migrate-core/scripts/parity-e2e.spec.ts` | 仓库外 Playwright 双端同源 HAR 回放与跨端口认证同步模板 |
-| `.github/skills/migrate-core/scripts/lib/` | 9 个零外部依赖模块：`fs-git` / `vue-sfc` / `openwc-ast` / `stack-detect` / `dep-graph` / `exemplar-prober` / `legacy-prober` / `blueprint` / `codemod` |
+| `.github/skills/migrate-core/scripts/lib/` | 10 个零外部依赖模块：`fs-git` / `vue-sfc` / `openwc-ast` / `stack-detect` / `dep-graph` / `exemplar-prober` / `legacy-prober` / `blueprint` / `codemod` / `neutrality-terms` |
 | `.github/skills/migrate-core/references/adapters-{react,vue,openwc}.md` | 三大技术栈迁移映射与踩坑手册（零硬编码私有定制细节） |
 | `.github/skills/migrate-probe-exemplar/` | 标杆新项目探测器 Skill + `/migrate-probe-exemplar` |
 | `.github/skills/migrate-probe-legacy/` | 老项目业务与依赖 DAG 探测器 Skill + `/migrate-probe-legacy` |
@@ -823,9 +867,10 @@ git -C <old-repo> worktree add <abs-legacy-ref> <老项目分支名>
 | `probe-legacy [--dir ../legacy-ref] [--json]` | 只读探测老项目、建全库 import DAG 与 Wave 0→4 波次 |
 | `plan [--mode strict-parity\|spec-guided] [--strategy auto\|parallel-branch\|in-place] [--json]` | 双源比对生成 `.migrate/migration-blueprint.json` 与 `.md` |
 | `bootstrap-done` / `bootstrap-fail --reason <msg>` | 校验底座工作区干净并登记 `DONE` 桥接 `.parity/`，或登记 `BOOTSTRAP_BLOCKED` |
-| `codemod <module> [--force]` | 对纯 JS/TS 非 UI 模块执行确定性 CJS→ESM 机械转换 |
+| `codemod <module> [--force] [--dry-run]` | 对纯 JS/TS 非 UI 模块执行确定性 CJS→ESM 机械转换 |
 | `wave-next [--json]` | 按 Wave 0→4 与 `parity` 桥接状态调度下一步动作（含 `BOOTSTRAP_BLOCKED` / `DEPENDENCY_BLOCKED` / 跳过 `RETRY_LATER`） |
 | `start-migrate <mod>` / `mark-migrated <mod> [--new-paths a,b]` | 登记模块迁移起止并同步路径至 `.parity/modules.json` |
+| `guard-commit [--json]` | 提交前显式清单守卫，检查暂存区、工作区与已跟踪文件是否含内部名称清单文件；命中退出码 `2`，git 调用失败 fail-closed 退出码 `3` |
 | `block-module <mod> --reason <msg>` | 登记迁移阶段模块阻塞状态（避免无限卡死波次循环） |
 | `status` / `report` | 查看波次看板 / 生成 `.migrate/SUMMARY.md` |
 
@@ -869,6 +914,7 @@ git -C <old-repo> worktree add <abs-legacy-ref> <老项目分支名>
 
 ## 安全与合规设计
 - 全程**不读取或输出任何 `.env*` 明文密钥值**；
+- 每次显式 `git add` 之后、`git commit` 之前先运行 `node .github/skills/migrate-core/scripts/migrate.mjs guard-commit`；命中内部名称清单文件（退出码 `2`）时立即 `git reset HEAD -- <清单文件>` 移除并停止提交，守卫自身失败（如 git 不可用，退出码 `3`）按 fail-closed 同样停止提交；
 - 严禁 `--no-verify` 跳过仓库 `commit-msg` hook，严禁自动 `git push`；
 - Playwright 严格运行在业务仓库外的独立目录 `../parity-e2e`，不污染业务仓库依赖。
 
@@ -878,15 +924,16 @@ git -C <old-repo> worktree add <abs-legacy-ref> <老项目分支名>
 
 ```bash
 npm test          # node --test tests/*.test.mjs
-npm run lint      # scripts/lint-repo.mjs：.mjs 语法、.json/JSONC 校验、中性化扫描、.env* 与本机路径拦截
+npm run lint      # scripts/lint-repo.mjs：.mjs 语法、.json/JSONC 校验、中性化扫描、.env* 与本机路径拦截、被跟踪清单文件（[terms-leak]）拦截
 npm run typecheck # scripts/typecheck-repo.mjs：parity-e2e.spec.ts 类型校验 + 全量 .mjs AST 解析
 ```
 
-**开源中性化守卫**：仓库内**不保存任何组织私有字样**（包括禁用词表本身），由三层组成：
+**开源中性化守卫**：仓库内**不保存任何组织私有字样**（包括禁用词表本身），由四层组成：
 
 - 内置通用规则：拦截内部口吻的通用表述、`.env*` 入库与本机绝对路径（规则本身不含任何具体组织名称）；
 - 通用结构守卫：套件脚本不得硬编码项目专属鉴权路由，只允许 `/login`、`/signin`、`/oauth`、`/callback`、`/auth/callback`、`/sso` 等通用默认值，其余必须来自 `.parity/project-rules.json` 的 `authRoutePatterns`；
-- 维护者本地词表（可选、不入库）：把组织私有字样写进仓库根目录的 `.neutrality-terms.local.json`（已在 `.gitignore` 忽略），或用环境变量 `FMK_NEUTRALITY_TERMS`（JSON 字符串数组）传入；`lint` 与测试会按该词表扫描 `.github/`、`README.md`、`CHANGELOG.md`、`.parity/`、`.vscode/`。
+- 本地词表（可选、不入库）：环境变量 `FMK_NEUTRALITY_TERMS`（JSON 字符串数组）**存在即完全覆盖**；缺省时自动合并仓库根目录 `.neutrality-terms.local.json`（已在 `.gitignore` 忽略）与本机内部名称清单（默认 `<homedir>/.frontend-migration-kit/neutrality-terms.json`，可用 `FMK_NEUTRALITY_HOME` 覆盖目录），`lint` 与测试会按该词表扫描 `.github/`、`README.md`、`CHANGELOG.md`、`.parity/`、`.vscode/`；
+- 提交拦截与防泄漏守卫：`migrate.mjs guard-commit` 与 `bootstrap-done` / `mark-migrated` / `wave-next` / `parity.mjs quarantine` / `parity.mjs restore-patch` 均调用同一 fail-closed 守卫（命中退出码 `2`，git 失败退出码 `3`），`npm run lint` 的 `[terms-leak]` 检查也会拒绝被 git 跟踪的清单文件（见下方「内部名称清单」）。
 
 ## 内部名称清单
 

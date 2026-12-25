@@ -12,10 +12,8 @@
    - 若差异属于经人工审批的有意偏离，必须先核对 `.parity/allowed-diffs.md`（存在合法 `diffId` 方可登记豁免）；
    - 否则在新分支修复真实回归（严禁修改老分支参考代码，严禁为了绕过失败修改 E2E 断言）。
 3. 补齐或更新覆盖该回归点的定向单测，并通过 `node .github/skills/migrate-core/scripts/parity.mjs run-tests <模块名> --cmd '<定向单测命令>'` 运行（**必须显式传测试命令**，脚本不会自动读取 `.parity/config.json` 的 `unitTest.runCmd`；也可写成 `run-tests <模块名> -- <argv...>`；兼容 `@web/test-runner` / Jest / Vitest；实际通过测试数必须 > 0，严禁空跑测试参数）。若 `.parity/config.json` 配有 `typecheckCmd` / `buildCmd`，一并执行确保通过。
-4. **提交前必须先跑清单守卫**：`node .github/skills/migrate-core/scripts/migrate.mjs guard-commit`，守卫通过后才能进入下一步；守卫报错即表示内部名称清单文件（`.neutrality-terms.local.json`、`neutrality-terms.json`、`neutrality-terms.state.json`）进入了暂存区或工作区，立即 `git reset HEAD -- <清单文件>` 移除并**停止本次提交**。守卫自身失败（git 不可用等）按失败处理，同样不得提交。
-5. 显式 `git add <源码与单测文件...>`（严禁 `git add .`），按传入的 `recentCommitSubjects` 规范做原子本地提交（严禁 `--no-verify`、严禁 `git push`）。
-   - 若遇外部 `commit-msg` hook / SSO / OIDC / IdP 鉴权失败，立即停止并返回 `STATUS: AUTH_BLOCKED`；
-   - 若核查后确认无代码回归（如环境瞬态或已合法豁免），不做空提交并返回 `STATUS: CLEAN`。
+4. 显式 `git add <源码与单测文件...>`（严禁 `git add .` / `git add -A`）；若核查后确认无代码回归（如环境瞬态或已合法豁免），不做空提交并返回 `STATUS: CLEAN`。
+5. **提交前必须先跑清单守卫**：显式 `git add` 之后、`git commit` 之前运行 `node .github/skills/migrate-core/scripts/migrate.mjs guard-commit`，守卫通过后才能执行提交；守卫报错（退出码 `2`）即表示内部名称清单文件（`.neutrality-terms.local.json`、`neutrality-terms.json`、`neutrality-terms.state.json`）进入了暂存区、工作区或已被跟踪，立即 `git reset HEAD -- <清单文件>` 移除并**停止本次提交**。守卫自身失败（如 git 不可用，退出码 `3`）按 fail-closed 处理，同样不得提交。守卫通过后，按传入的 `recentCommitSubjects` 规范做原子本地提交（严禁 `--no-verify`、严禁 `git push`）；若遇外部 `commit-msg` hook / SSO / OIDC / IdP 鉴权失败，立即停止并返回 `STATUS: AUTH_BLOCKED`。
 6. 若修复改变了受影响模块的外部可观察行为，在回报中明确列出模块名，由总控触发独立裁判会话执行定向 `node .github/skills/migrate-core/scripts/parity.mjs recheck <模块名>`（严禁同一会话自审）。
 
 ## 返回格式（不超过 5 行）

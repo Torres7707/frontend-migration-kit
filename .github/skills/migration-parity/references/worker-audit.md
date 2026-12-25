@@ -38,8 +38,8 @@ node .github/skills/migrate-core/scripts/parity.mjs audit <模块名>
   {
     "id": "DEC-NEW-3",
     "verdict": "ALLOWED_DIFF",
-    "diffId": "AD-001",
-    "evidence": "对应 .parity/allowed-diffs.md 中已登记豁免 AD-001"
+    "diffId": "DIFF-001",
+    "evidence": "对应 .parity/allowed-diffs.md 中已登记豁免 DIFF-001"
   }
 ]
 ```
