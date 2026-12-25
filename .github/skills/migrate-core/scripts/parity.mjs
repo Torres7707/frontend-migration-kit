@@ -3596,24 +3596,23 @@ function isSensitiveKey(key) {
   return SENSITIVE_KEY_EXACT_RE.test(k) || SENSITIVE_KEY_BROAD_RE.test(k);
 }
 
-function redactMultipartText(raw) {
-  if (raw === null || raw === undefined) return '';
-  return String(raw).replace(
-    /(Content-Disposition\s*:\s*form-data\b[^\r\n]*?\bname\s*=\s*(["']?)([^"';\r\n]+)\2[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*?\r?\n)([\s\S]*?)(?=\r?\n--|$)/gi,
-    (full, header, _q, fieldName) => {
-      if (
-        /(?:authorization|cookie|set-cookie|x-auth-token|x-csrf-token|x-xsrf-token|password|passwd|secret|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|token)/i.test(
-          fieldName.trim()
-        )
-      ) {
-        return `${header}[REDACTED]`;
-      }
-      return full;
-    }
-  );
+function extractMultipartBoundary(contentType, rawBody) {
+  if (contentType) {
+    const m = String(contentType).match(
+      /(?:^|;)\s*boundary\s*=\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;"'\r\n]+))/i
+    );
+    const declared = (m?.[1] || m?.[2] || m?.[3] || '').trim();
+    if (declared) return declared;
+  }
+  if (rawBody) {
+    const leadMatch = String(rawBody).match(/^(?:[ \t]*\r?\n)*--([^\r\n]+?)[ \t]*(?:\r?\n|$)/);
+    const candidate = (leadMatch?.[1] || '').trim();
+    if (candidate && !candidate.endsWith('--')) return candidate;
+  }
+  return null;
 }
 
-function redactSensitiveText(raw) {
+function redactPlainSensitiveText(raw) {
   if (raw === null || raw === undefined) return '';
   const kvKey =
     '[A-Za-z0-9_.-]*(?:authorization|set-cookie|cookie|x-auth-token|x-csrf-token|x-xsrf-token|password|passwd|secret|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|token)[A-Za-z0-9_.-]*';
@@ -3622,7 +3621,7 @@ function redactSensitiveText(raw) {
     `\\b(${kvKey})(\\s*[:=]\\s*)(?!['"]|\\[REDACTED\\]|Bearer\\s+\\[REDACTED\\])[^\\s,;)}\\]&"']+`,
     'gi'
   );
-  return redactMultipartText(raw)
+  return String(raw)
     .replace(/\bBearer\s+[^\s'",;)}\]]+/gi, 'Bearer [REDACTED]')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b/g, '[REDACTED]')
     .replace(quotedKvRe, '$1$2$1$3$4[REDACTED]$4')
@@ -3635,6 +3634,133 @@ function redactSensitiveText(raw) {
       }
     )
     .replace(unquotedKvRe, '$1$2[REDACTED]');
+}
+
+function parseMultipartPartHeaders(headerBlock, strict = false) {
+  const lines = String(headerBlock || '').split(/\r?\n/);
+  const unfolded = [];
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    if (/^[ \t]+/.test(line) && unfolded.length > 0) {
+      unfolded[unfolded.length - 1] += ` ${line.trim()}`;
+    } else {
+      unfolded.push(line);
+    }
+  }
+  let contentType = '';
+  let dispositionName = '';
+  const sanitizedLines = [];
+  for (const line of unfolded) {
+    const colonIdx = line.indexOf(':');
+    if (colonIdx === -1) {
+      if (strict) throw new Error(`Malformed multipart part header: ${line.slice(0, 80)}`);
+      sanitizedLines.push(redactPlainSensitiveText(line));
+      continue;
+    }
+    const headerName = line.slice(0, colonIdx).trim();
+    if (!/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(headerName)) {
+      if (strict) throw new Error(`Malformed multipart header name: ${headerName.slice(0, 80)}`);
+      sanitizedLines.push(redactPlainSensitiveText(line));
+      continue;
+    }
+    const headerValue = line.slice(colonIdx + 1).trim();
+    const lowerName = headerName.toLowerCase();
+    if (lowerName === 'content-type') {
+      contentType = headerValue;
+    } else if (lowerName === 'content-disposition') {
+      const nameMatch = headerValue.match(/\bname\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\s\r\n]+))/i);
+      dispositionName = (nameMatch?.[1] ?? nameMatch?.[2] ?? nameMatch?.[3] ?? '').trim();
+    }
+    const safeVal = isSensitiveKey(headerName) ? '[REDACTED]' : redactPlainSensitiveText(headerValue);
+    sanitizedLines.push(`${headerName}: ${safeVal}`);
+  }
+  const eol = String(headerBlock || '').includes('\r\n') ? '\r\n' : '\n';
+  return { headersText: sanitizedLines.join(eol), contentType, dispositionName };
+}
+
+function redactMultipartText(raw, contentType = undefined, opts = {}) {
+  if (raw === null || raw === undefined) return '';
+  const strict = Boolean(opts.strict);
+  const depth = opts.depth ?? 0;
+  const maxDepth = opts.maxDepth ?? 8;
+  if (depth > maxDepth) {
+    throw new Error(`Multipart nesting exceeded max depth (${maxDepth})`);
+  }
+  const text = String(raw);
+  const boundary = extractMultipartBoundary(contentType, text);
+  if (!boundary) {
+    if (strict) throw new Error('Multipart payload missing declared boundary');
+    return redactPlainSensitiveText(text);
+  }
+  const delimRe = new RegExp(`(^|\\r?\\n)(--${escapeRegExp(boundary)}(--)?[ \\t]*)(?=\\r?\\n|$)`, 'g');
+  const openMatches = [];
+  let closingMatch = null;
+  let m;
+  while ((m = delimRe.exec(text)) !== null) {
+    const entry = { start: m.index, end: m.index + m[0].length, lead: m[1], marker: m[2] };
+    if (m[3] === '--') {
+      closingMatch = entry;
+      break;
+    }
+    openMatches.push(entry);
+  }
+  if (openMatches.length === 0 || !closingMatch) {
+    if (strict) throw new Error(`Multipart payload missing opening or closing boundary (${boundary})`);
+    return redactPlainSensitiveText(text);
+  }
+  const parts = [];
+  const preamble = text.slice(0, openMatches[0].start);
+  if (preamble) parts.push(redactPlainSensitiveText(preamble));
+  for (let i = 0; i < openMatches.length; i++) {
+    const cur = openMatches[i];
+    const next = i + 1 < openMatches.length ? openMatches[i + 1] : closingMatch;
+    parts.push(`${cur.lead}${cur.marker}`);
+    const afterMarker = text.slice(cur.end, next.start);
+    const lbMatch = afterMarker.match(/^(\r?\n)/);
+    if (!lbMatch) {
+      if (strict) throw new Error(`Malformed multipart part after boundary (${boundary})`);
+      parts.push(redactPlainSensitiveText(afterMarker));
+      continue;
+    }
+    const openEol = lbMatch[1];
+    const partRaw = afterMarker.slice(openEol.length);
+    const sepMatch = partRaw.match(/\r?\n\r?\n/);
+    if (!sepMatch || sepMatch.index === undefined) {
+      if (strict) throw new Error(`Malformed multipart part missing header/body separator (${boundary})`);
+      parts.push(`${openEol}${redactPlainSensitiveText(partRaw)}`);
+      continue;
+    }
+    const headerBlock = partRaw.slice(0, sepMatch.index);
+    const sep = sepMatch[0];
+    const partBody = partRaw.slice(sepMatch.index + sep.length);
+    const parsedHeaders = parseMultipartPartHeaders(headerBlock, strict);
+    let safeBody;
+    if (isSensitiveKey(parsedHeaders.dispositionName)) {
+      safeBody = '[REDACTED]';
+    } else if (/^multipart\//i.test(parsedHeaders.contentType.trim())) {
+      safeBody = redactMultipartText(partBody, parsedHeaders.contentType, {
+        strict,
+        depth: depth + 1,
+        maxDepth
+      });
+    } else {
+      safeBody = redactPlainSensitiveText(partBody);
+    }
+    parts.push(`${openEol}${parsedHeaders.headersText}${sep}${safeBody}`);
+  }
+  parts.push(`${closingMatch.lead}${closingMatch.marker}`);
+  const epilogue = text.slice(closingMatch.end);
+  if (epilogue) parts.push(redactPlainSensitiveText(epilogue));
+  return parts.join('');
+}
+
+function redactSensitiveText(raw) {
+  if (raw === null || raw === undefined) return '';
+  const text = String(raw);
+  if (/^(?:[ \t]*\r?\n)*--[^\r\n]+\r?\n/.test(text) && /Content-(?:Disposition|Type)\s*:/i.test(text)) {
+    return redactMultipartText(text, undefined, { strict: false, depth: 0, maxDepth: 8 });
+  }
+  return redactPlainSensitiveText(text);
 }
 
 function redactSensitiveObject(val, seen = new WeakSet()) {

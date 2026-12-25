@@ -148,16 +148,186 @@ function isSensitiveKey(key: string): boolean {
   return SENSITIVE_KEY_RE.test(String(key || '').trim());
 }
 
-function redactMultipartText(raw: string): string {
-  return String(raw || '').replace(
-    /(Content-Disposition\s*:\s*form-data\b[^\r\n]*?\bname\s*=\s*(["']?)([^"';\r\n]+)\2[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*?\r?\n)([\s\S]*?)(?=\r?\n--|$)/gi,
-    (full: string, header: string, _q: string, fieldName: string) => {
-      if (isSensitiveKey(fieldName)) {
-        return `${header}[REDACTED]`;
-      }
-      return full;
-    }
+const MAX_MULTIPART_DEPTH = 8;
+
+function extractMultipartBoundary(contentType?: string, rawBody?: string): string | null {
+  if (contentType) {
+    const m = String(contentType).match(
+      /(?:^|;)\s*boundary\s*=\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;"'\r\n]+))/i
+    );
+    const declared = (m?.[1] || m?.[2] || m?.[3] || '').trim();
+    if (declared) return declared;
+  }
+  if (rawBody) {
+    const leadMatch = String(rawBody).match(/^(?:[ \t]*\r?\n)*--([^\r\n]+?)[ \t]*(?:\r?\n|$)/);
+    const candidate = (leadMatch?.[1] || '').trim();
+    if (candidate && !candidate.endsWith('--')) return candidate;
+  }
+  return null;
+}
+
+function redactPlainSensitiveText(raw: string): string {
+  const kvKey =
+    '[A-Za-z0-9_.-]*(?:authorization|set-cookie|cookie|x-auth-token|x-csrf-token|x-xsrf-token|password|passwd|secret|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|token)[A-Za-z0-9_.-]*';
+  const quotedKvRe = new RegExp(`(['"]?)\\b(${kvKey})\\1(\\s*[:=]\\s*)(['"])(?:\\\\.|(?!\\4)[^\\\\])*\\4`, 'gi');
+  const unquotedKvRe = new RegExp(
+    `\\b(${kvKey})(\\s*[:=]\\s*)(?!['"]|\\[REDACTED\\]|Bearer\\s+\\[REDACTED\\])[^\\s,;)}\\]&"']+`,
+    'gi'
   );
+  return String(raw || '')
+    .replace(/\bBearer\s+[^\s'",;)}\]]+/gi, 'Bearer [REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b/g, '[REDACTED]')
+    .replace(quotedKvRe, '$1$2$1$3$4[REDACTED]$4')
+    .replace(
+      /(^|[ \t])(authorization|set-cookie|cookie|x-auth-token|x-csrf-token|x-xsrf-token)(\s*:\s*)(?!['"])([^\r\n'"]+)/gim,
+      (_m, lead: string, key: string, sep: string, val: string) => {
+        if (/^Bearer\s+\[REDACTED\]$/i.test(val.trim())) return `${lead}${key}${sep}Bearer [REDACTED]`;
+        return `${lead}${key}${sep}[REDACTED]`;
+      }
+    )
+    .replace(unquotedKvRe, '$1$2[REDACTED]');
+}
+
+function parseMultipartPartHeaders(
+  headerBlock: string,
+  strict: boolean
+): { headersText: string; contentType: string; dispositionName: string } {
+  const lines = headerBlock.split(/\r?\n/);
+  const unfolded: string[] = [];
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    if (/^[ \t]+/.test(line) && unfolded.length > 0) {
+      unfolded[unfolded.length - 1] += ` ${line.trim()}`;
+    } else {
+      unfolded.push(line);
+    }
+  }
+
+  let contentType = '';
+  let dispositionName = '';
+  const sanitizedLines: string[] = [];
+  for (const line of unfolded) {
+    const colonIdx = line.indexOf(':');
+    if (colonIdx === -1) {
+      if (strict) throw new Error(`Malformed multipart part header: ${line.slice(0, 80)}`);
+      sanitizedLines.push(redactPlainSensitiveText(line));
+      continue;
+    }
+    const headerName = line.slice(0, colonIdx).trim();
+    if (!/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(headerName)) {
+      if (strict) throw new Error(`Malformed multipart header name: ${headerName.slice(0, 80)}`);
+      sanitizedLines.push(redactPlainSensitiveText(line));
+      continue;
+    }
+    const headerValue = line.slice(colonIdx + 1).trim();
+    const lowerName = headerName.toLowerCase();
+    if (lowerName === 'content-type') {
+      contentType = headerValue;
+    } else if (lowerName === 'content-disposition') {
+      const nameMatch = headerValue.match(/\bname\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\s\r\n]+))/i);
+      dispositionName = (nameMatch?.[1] ?? nameMatch?.[2] ?? nameMatch?.[3] ?? '').trim();
+    }
+    const safeVal = isSensitiveKey(headerName) ? '[REDACTED]' : redactPlainSensitiveText(headerValue);
+    sanitizedLines.push(`${headerName}: ${safeVal}`);
+  }
+  const eol = headerBlock.includes('\r\n') ? '\r\n' : '\n';
+  return { headersText: sanitizedLines.join(eol), contentType, dispositionName };
+}
+
+function redactMultipartPayload(
+  raw: string,
+  contentType?: string,
+  opts: { strict?: boolean; depth?: number; maxDepth?: number } = {}
+): string {
+  const strict = opts.strict ?? true;
+  const depth = opts.depth ?? 0;
+  const maxDepth = opts.maxDepth ?? MAX_MULTIPART_DEPTH;
+  if (depth > maxDepth) {
+    throw new Error(`Multipart nesting exceeded max depth (${maxDepth})`);
+  }
+
+  const text = String(raw || '');
+  const boundary = extractMultipartBoundary(contentType, text);
+  if (!boundary) {
+    if (strict) throw new Error('Multipart payload missing declared boundary');
+    return redactPlainSensitiveText(text);
+  }
+
+  const delimRe = new RegExp(`(^|\\r?\\n)(--${escapeRegExp(boundary)}(--)?[ \\t]*)(?=\\r?\\n|$)`, 'g');
+  const openMatches: Array<{ start: number; end: number; lead: string; marker: string }> = [];
+  let closingMatch: { start: number; end: number; lead: string; marker: string } | null = null;
+  let m: RegExpExecArray | null;
+  while ((m = delimRe.exec(text)) !== null) {
+    const entry = {
+      start: m.index,
+      end: m.index + m[0].length,
+      lead: m[1],
+      marker: m[2]
+    };
+    if (m[3] === '--') {
+      closingMatch = entry;
+      break;
+    }
+    openMatches.push(entry);
+  }
+
+  if (openMatches.length === 0 || !closingMatch) {
+    if (strict) throw new Error(`Multipart payload missing opening or closing boundary (${boundary})`);
+    return redactPlainSensitiveText(text);
+  }
+
+  const parts: string[] = [];
+  const preamble = text.slice(0, openMatches[0].start);
+  if (preamble) parts.push(redactPlainSensitiveText(preamble));
+
+  for (let i = 0; i < openMatches.length; i++) {
+    const cur = openMatches[i];
+    const next = i + 1 < openMatches.length ? openMatches[i + 1] : closingMatch;
+    parts.push(`${cur.lead}${cur.marker}`);
+
+    const afterMarker = text.slice(cur.end, next.start);
+    const lbMatch = afterMarker.match(/^(\r?\n)/);
+    if (!lbMatch) {
+      if (strict) throw new Error(`Malformed multipart part after boundary (${boundary})`);
+      parts.push(redactPlainSensitiveText(afterMarker));
+      continue;
+    }
+    const openEol = lbMatch[1];
+    const partRaw = afterMarker.slice(openEol.length);
+    const sepMatch = partRaw.match(/\r?\n\r?\n/);
+    if (!sepMatch || sepMatch.index === undefined) {
+      if (strict) throw new Error(`Malformed multipart part missing header/body separator (${boundary})`);
+      parts.push(`${openEol}${redactPlainSensitiveText(partRaw)}`);
+      continue;
+    }
+    const headerBlock = partRaw.slice(0, sepMatch.index);
+    const sep = sepMatch[0];
+    const partBody = partRaw.slice(sepMatch.index + sep.length);
+    const parsedHeaders = parseMultipartPartHeaders(headerBlock, strict);
+
+    let safeBody: string;
+    if (isSensitiveKey(parsedHeaders.dispositionName)) {
+      safeBody = '[REDACTED]';
+    } else if (/^multipart\//i.test(parsedHeaders.contentType.trim())) {
+      safeBody = redactMultipartPayload(partBody, parsedHeaders.contentType, {
+        strict,
+        depth: depth + 1,
+        maxDepth
+      });
+    } else {
+      safeBody = redactBodyText(partBody, parsedHeaders.contentType, {
+        strict,
+        depth: depth + 1,
+        maxDepth
+      });
+    }
+    parts.push(`${openEol}${parsedHeaders.headersText}${sep}${safeBody}`);
+  }
+
+  parts.push(`${closingMatch.lead}${closingMatch.marker}`);
+  const epilogue = text.slice(closingMatch.end);
+  if (epilogue) parts.push(redactPlainSensitiveText(epilogue));
+  return parts.join('');
 }
 
 function redactFormUrlEncoded(raw: string): string {
@@ -180,25 +350,11 @@ function redactFormUrlEncoded(raw: string): string {
 }
 
 function redactSensitiveText(raw: string): string {
-  const kvKey =
-    '[A-Za-z0-9_.-]*(?:authorization|set-cookie|cookie|x-auth-token|x-csrf-token|x-xsrf-token|password|passwd|secret|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|token)[A-Za-z0-9_.-]*';
-  const quotedKvRe = new RegExp(`(['"]?)\\b(${kvKey})\\1(\\s*[:=]\\s*)(['"])(?:\\\\.|(?!\\4)[^\\\\])*\\4`, 'gi');
-  const unquotedKvRe = new RegExp(
-    `\\b(${kvKey})(\\s*[:=]\\s*)(?!['"]|\\[REDACTED\\]|Bearer\\s+\\[REDACTED\\])[^\\s,;)}\\]&"']+`,
-    'gi'
-  );
-  return redactMultipartText(raw)
-    .replace(/\bBearer\s+[^\s'",;)}\]]+/gi, 'Bearer [REDACTED]')
-    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b/g, '[REDACTED]')
-    .replace(quotedKvRe, '$1$2$1$3$4[REDACTED]$4')
-    .replace(
-      /(^|[ \t])(authorization|set-cookie|cookie|x-auth-token|x-csrf-token|x-xsrf-token)(\s*:\s*)(?!['"])([^\r\n'"]+)/gim,
-      (_m, lead: string, key: string, sep: string, val: string) => {
-        if (/^Bearer\s+\[REDACTED\]$/i.test(val.trim())) return `${lead}${key}${sep}Bearer [REDACTED]`;
-        return `${lead}${key}${sep}[REDACTED]`;
-      }
-    )
-    .replace(unquotedKvRe, '$1$2[REDACTED]');
+  const text = String(raw || '');
+  if (/^(?:[ \t]*\r?\n)*--[^\r\n]+\r?\n/.test(text) && /Content-(?:Disposition|Type)\s*:/i.test(text)) {
+    return redactMultipartPayload(text, undefined, { strict: false, depth: 0, maxDepth: MAX_MULTIPART_DEPTH });
+  }
+  return redactPlainSensitiveText(text);
 }
 
 function redactSensitiveObject(val: unknown, seen: WeakSet<object> = new WeakSet()): unknown {
@@ -246,13 +402,35 @@ function redactUrlQuery(rawUrl: string): string {
   }
 }
 
-function redactBodyText(text: string, mimeType?: string): string {
+function resolveEffectiveMimeType(
+  declaredMime?: string,
+  headers?: Array<{ name: string; value: string }>
+): string | undefined {
+  if (declaredMime && /\bboundary\s*=/i.test(declaredMime)) return declaredMime;
+  if (Array.isArray(headers)) {
+    const ctHeader = headers.find((h) => String(h.name || '').toLowerCase() === 'content-type');
+    if (ctHeader && typeof ctHeader.value === 'string') {
+      if (/\bboundary\s*=/i.test(ctHeader.value) || !declaredMime) return ctHeader.value;
+    }
+  }
+  return declaredMime;
+}
+
+function redactBodyText(
+  text: string,
+  mimeType?: string,
+  opts: { strict?: boolean; depth?: number; maxDepth?: number } = {}
+): string {
   const mt = String(mimeType || '').toLowerCase();
+  if (/multipart\//i.test(mt)) {
+    return redactMultipartPayload(text, mimeType, {
+      strict: opts.strict ?? true,
+      depth: opts.depth ?? 0,
+      maxDepth: opts.maxDepth ?? MAX_MULTIPART_DEPTH
+    });
+  }
   if (mt.includes('application/x-www-form-urlencoded')) {
     return redactFormUrlEncoded(text);
-  }
-  if (mt.includes('multipart/form-data')) {
-    return redactSensitiveText(text);
   }
   try {
     const parsed = JSON.parse(text);
@@ -261,7 +439,7 @@ function redactBodyText(text: string, mimeType?: string): string {
     if (/^[^=\s{}[\]]+=[^&\r\n]*(?:&[^=\s{}[\]]+=[^&\r\n]*)*$/.test(text.trim())) {
       return redactFormUrlEncoded(text);
     }
-    return redactSensitiveText(text);
+    return redactPlainSensitiveText(text);
   }
 }
 
@@ -309,7 +487,8 @@ function redactHarFileOnDisk(harPath: string): void {
         }
         if (entry.request.postData) {
           if (typeof entry.request.postData.text === 'string') {
-            entry.request.postData.text = redactBodyText(entry.request.postData.text, entry.request.postData.mimeType);
+            const effectiveMime = resolveEffectiveMimeType(entry.request.postData.mimeType, entry.request.headers);
+            entry.request.postData.text = redactBodyText(entry.request.postData.text, effectiveMime, { strict: true });
           }
           if (Array.isArray(entry.request.postData.params)) {
             entry.request.postData.params = entry.request.postData.params.map((p) => ({
@@ -330,7 +509,8 @@ function redactHarFileOnDisk(harPath: string): void {
           entry.response.cookies = entry.response.cookies.map((c) => ({ name: c.name, value: '[REDACTED]' }));
         }
         if (entry.response.content && typeof entry.response.content.text === 'string') {
-          entry.response.content.text = redactBodyText(entry.response.content.text, entry.response.content.mimeType);
+          const effectiveMime = resolveEffectiveMimeType(entry.response.content.mimeType, entry.response.headers);
+          entry.response.content.text = redactBodyText(entry.response.content.text, effectiveMime, { strict: true });
         }
       }
     }

@@ -763,7 +763,7 @@ function loadSpecRedactionHelpers() {
   const ts = resolveTypeScript();
   const spec = fs.readFileSync(SPEC_PATH, 'utf8');
   const keyReMatch = spec.match(/const SENSITIVE_KEY_RE =[\s\S]*?;/);
-  const startIdx = spec.indexOf('function isSensitiveKey(');
+  const startIdx = spec.indexOf('function escapeRegExp(');
   const endIdx = spec.indexOf('function createApiMatcher(');
   assert.ok(keyReMatch && startIdx !== -1 && endIdx > startIdx, 'Could not locate redaction helpers in parity-e2e.spec.ts');
   const snippet = `${keyReMatch[0]}\n${spec.slice(startIdx, endIdx)}\nmodule.exports = { redactSensitiveText, redactFormUrlEncoded, redactHarFileOnDisk };`;
@@ -897,6 +897,13 @@ test('FIX #2: Windows .cmd/.bat spawn uses quoted verbatim command string with w
 test('FIX #3: URL-encoded form, multipart/form-data, and corrupt HAR fail-closed redaction', () => {
   const { redactSensitiveText, redactFormUrlEncoded, redactHarFileOnDisk } = loadSpecRedactionHelpers();
   const parityHelpers = loadParityHelperExports([
+    { name: 'SENSITIVE_KEY_EXACT_RE', isConst: true },
+    { name: 'SENSITIVE_KEY_BROAD_RE', isConst: true },
+    'escapeRegExp',
+    'isSensitiveKey',
+    'redactPlainSensitiveText',
+    'extractMultipartBoundary',
+    'parseMultipartPartHeaders',
     'redactMultipartText',
     'redactSensitiveText'
   ]);
@@ -963,6 +970,206 @@ test('FIX #3: URL-encoded form, multipart/form-data, and corrupt HAR fail-closed
       (err) => err instanceof Error && /PARITY_HAR_REDACTION_FAILED/.test(err.message)
     );
     assert.equal(fs.existsSync(badHarPath), false, 'Corrupt unredacted HAR must be deleted fail-closed');
+  } finally {
+    fs.rmSync(harDir, { recursive: true, force: true });
+  }
+});
+
+test('FIX #3b: nested multipart HAR redaction respects declared boundaries and malformed multipart fails closed', () => {
+  const { redactHarFileOnDisk } = loadSpecRedactionHelpers();
+  const parityHelpers = loadParityHelperExports([
+    { name: 'SENSITIVE_KEY_EXACT_RE', isConst: true },
+    { name: 'SENSITIVE_KEY_BROAD_RE', isConst: true },
+    'escapeRegExp',
+    'isSensitiveKey',
+    'redactPlainSensitiveText',
+    'extractMultipartBoundary',
+    'parseMultipartPartHeaders',
+    'redactMultipartText',
+    'redactSensitiveText'
+  ]);
+
+  const innerMultipart = [
+    '--innerB',
+    'Content-Disposition: form-data; name="note"',
+    '',
+    'keep-sibling-note',
+    '--innerB',
+    'Content-Disposition: form-data; name="password"',
+    '',
+    'nested-credential-123',
+    '--innerB--'
+  ].join('\r\n');
+
+  const nestedOuter = [
+    '--outerB',
+    'Content-Disposition: form-data; name="username"',
+    '',
+    'alice',
+    '--outerB',
+    'Content-Disposition: form-data; name="bundle"',
+    'Content-Type: multipart/mixed; boundary=innerB',
+    '',
+    innerMultipart,
+    '--outerB',
+    'Content-Disposition: form-data; name="password"',
+    '',
+    'first-half\r\n--fake-inner\r\nsecond-half-secret',
+    '--outerB--'
+  ].join('\r\n');
+
+  const harDir = makeTempDir('fmk-pkgd-nested-har-');
+  try {
+    // 1. Boundary declared in postData.mimeType
+    const nestedHar1 = path.join(harDir, 'nested-mime.har');
+    fs.writeFileSync(
+      nestedHar1,
+      JSON.stringify({
+        log: {
+          entries: [
+            {
+              request: {
+                url: 'http://127.0.0.1:3000/api/nested',
+                postData: { mimeType: 'multipart/form-data; boundary=outerB', text: nestedOuter }
+              }
+            }
+          ]
+        }
+      }),
+      'utf8'
+    );
+    redactHarFileOnDisk(nestedHar1);
+    const cleaned1 = fs.readFileSync(nestedHar1, 'utf8');
+    assert.ok(!cleaned1.includes('nested-credential-123'), `Leaked nested secret: ${cleaned1}`);
+    assert.ok(!cleaned1.includes('first-half'), `Leaked first half before fake boundary: ${cleaned1}`);
+    assert.ok(!cleaned1.includes('second-half-secret'), `Leaked second half after fake boundary: ${cleaned1}`);
+    assert.ok(cleaned1.includes('alice'));
+    assert.ok(cleaned1.includes('keep-sibling-note'));
+    assert.ok(cleaned1.includes('[REDACTED]'));
+
+    // 2. Boundary declared in request Content-Type header (omitted from postData.mimeType)
+    const nestedHar2 = path.join(harDir, 'nested-header.har');
+    fs.writeFileSync(
+      nestedHar2,
+      JSON.stringify({
+        log: {
+          entries: [
+            {
+              request: {
+                url: 'http://127.0.0.1:3000/api/nested-header',
+                headers: [{ name: 'Content-Type', value: 'multipart/form-data; boundary="outerB"' }],
+                postData: { mimeType: 'multipart/form-data', text: nestedOuter }
+              }
+            }
+          ]
+        }
+      }),
+      'utf8'
+    );
+    redactHarFileOnDisk(nestedHar2);
+    const cleaned2 = fs.readFileSync(nestedHar2, 'utf8');
+    assert.ok(!cleaned2.includes('nested-credential-123'), `Leaked nested secret (header boundary): ${cleaned2}`);
+    assert.ok(!cleaned2.includes('first-half'));
+    assert.ok(!cleaned2.includes('second-half-secret'));
+    assert.ok(cleaned2.includes('alice'));
+    assert.ok(cleaned2.includes('keep-sibling-note'));
+
+    // 3. Mirror check on parity.mjs redactSensitiveText
+    const parityCleaned = parityHelpers.redactSensitiveText(nestedOuter);
+    assert.ok(!parityCleaned.includes('nested-credential-123'), `parity.mjs leaked nested secret: ${parityCleaned}`);
+    assert.ok(!parityCleaned.includes('first-half'));
+    assert.ok(!parityCleaned.includes('second-half-secret'));
+    assert.ok(parityCleaned.includes('alice'));
+    assert.ok(parityCleaned.includes('keep-sibling-note'));
+
+    // 4. Malformed HAR: missing closing boundary -> fail closed & delete
+    const missingCloseHar = path.join(harDir, 'missing-close.har');
+    fs.writeFileSync(
+      missingCloseHar,
+      JSON.stringify({
+        log: {
+          entries: [
+            {
+              request: {
+                url: 'http://127.0.0.1:3000/api/broken',
+                postData: {
+                  mimeType: 'multipart/form-data; boundary=outerB',
+                  text: '--outerB\r\nContent-Disposition: form-data; name="password"\r\n\r\nleak-1'
+                }
+              }
+            }
+          ]
+        }
+      }),
+      'utf8'
+    );
+    assert.throws(
+      () => redactHarFileOnDisk(missingCloseHar),
+      (err) => err instanceof Error && /PARITY_HAR_REDACTION_FAILED/.test(err.message)
+    );
+    assert.equal(fs.existsSync(missingCloseHar), false, 'Missing-closing-boundary HAR must be deleted fail-closed');
+
+    // 5. Malformed HAR: missing header/body blank-line separator -> fail closed & delete
+    const badHeaderHar = path.join(harDir, 'bad-header.har');
+    fs.writeFileSync(
+      badHeaderHar,
+      JSON.stringify({
+        log: {
+          entries: [
+            {
+              request: {
+                url: 'http://127.0.0.1:3000/api/broken-header',
+                postData: {
+                  mimeType: 'multipart/form-data; boundary=outerB',
+                  text: '--outerB\r\nnot-a-valid-header-or-body\r\n--outerB--'
+                }
+              }
+            }
+          ]
+        }
+      }),
+      'utf8'
+    );
+    assert.throws(
+      () => redactHarFileOnDisk(badHeaderHar),
+      (err) => err instanceof Error && /PARITY_HAR_REDACTION_FAILED/.test(err.message)
+    );
+    assert.equal(fs.existsSync(badHeaderHar), false, 'Malformed-header HAR must be deleted fail-closed');
+
+    // 6. Excessive multipart nesting (> 8 levels) -> fail closed & delete
+    let deepBody = '--b10\r\nContent-Disposition: form-data; name="password"\r\n\r\ntoo-deep-secret\r\n--b10--';
+    for (let i = 9; i >= 0; i--) {
+      deepBody = [
+        `--b${i}`,
+        `Content-Disposition: form-data; name="wrap${i}"`,
+        `Content-Type: multipart/mixed; boundary=b${i + 1}`,
+        '',
+        deepBody,
+        `--b${i}--`
+      ].join('\r\n');
+    }
+    const tooDeepHar = path.join(harDir, 'too-deep.har');
+    fs.writeFileSync(
+      tooDeepHar,
+      JSON.stringify({
+        log: {
+          entries: [
+            {
+              request: {
+                url: 'http://127.0.0.1:3000/api/deep',
+                postData: { mimeType: 'multipart/form-data; boundary=b0', text: deepBody }
+              }
+            }
+          ]
+        }
+      }),
+      'utf8'
+    );
+    assert.throws(
+      () => redactHarFileOnDisk(tooDeepHar),
+      (err) => err instanceof Error && /PARITY_HAR_REDACTION_FAILED/.test(err.message)
+    );
+    assert.equal(fs.existsSync(tooDeepHar), false, 'Over-deep nested multipart HAR must be deleted fail-closed');
   } finally {
     fs.rmSync(harDir, { recursive: true, force: true });
   }
