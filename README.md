@@ -99,7 +99,7 @@ git -C <old-repo> worktree add <abs-legacy-ref> <老项目分支名>
 | `quarantine [--permanent\|--auth-blocked]` / `restore-patch` / `retry` / `unblock-plan` | 无损补丁备份隔离、鉴权熔断与实时清障计划 |
 | `sync-legacy [--from <rev>]` | 老分支新增需求一键增量追平（含已删文件 diff 保留） |
 | `preflight [--module <mod>] [--stack react\|vue\|openwc\|all] [--json]` | 多栈运行时反模式扫描（React 18/Zustand、Vue 3、Open-WC/Lit）与契约热点识别 |
-| `e2e-init` / `e2e-run [--mode all\|auth\|record\|verify]` | 自动探测鉴权画像、在仓库外 `../parity-e2e` 自动安装并一键跑通 Playwright 双端黑盒对拍（退出码 `0/2/3/4/5`） |
+| `e2e-init` / `e2e-run [--mode all\|auth\|record\|verify]` | 自动探测鉴权画像、在仓库外 `../parity-e2e` 自动安装并一键跑通 Playwright 双端黑盒对拍（退出码 `0/2/3/4/5`，其中 CLI 用法错误同样返回 `2`） |
 | `report` | 生成 `.parity/SUMMARY.md` 量化复盘报告 |
 
 ---
@@ -130,6 +130,22 @@ git -C <old-repo> worktree add <abs-legacy-ref> <老项目分支名>
 - 全程**不读取或输出任何 `.env*` 明文密钥值**；
 - 严禁 `--no-verify` 跳过仓库 `commit-msg` hook，严禁自动 `git push`；
 - Playwright 严格运行在业务仓库外的独立目录 `../parity-e2e`，不污染业务仓库依赖。
+
+## 开发态自检与开源中性化守卫
+
+本仓库自带零运行时依赖的自检脚本（根目录 `package.json`）：
+
+```bash
+npm test          # node --test tests/*.test.mjs
+npm run lint      # scripts/lint-repo.mjs：.mjs 语法、.json/JSONC 校验、中性化扫描、.env* 与本机路径拦截
+npm run typecheck # scripts/typecheck-repo.mjs：parity-e2e.spec.ts 类型校验 + 全量 .mjs AST 解析
+```
+
+**开源中性化守卫**：仓库内**不保存任何组织私有字样**（包括禁用词表本身），由三层组成：
+
+- 内置通用规则：拦截内部口吻的通用表述、`.env*` 入库与本机绝对路径（规则本身不含任何具体组织名称）；
+- 通用结构守卫：套件脚本不得硬编码项目专属鉴权路由，只允许 `/login`、`/signin`、`/oauth`、`/callback`、`/auth/callback`、`/sso` 等通用默认值，其余必须来自 `.parity/project-rules.json` 的 `authRoutePatterns`；
+- 维护者本地词表（可选、不入库）：把组织私有字样写进仓库根目录的 `.neutrality-terms.local.json`（已在 `.gitignore` 忽略），或用环境变量 `FMK_NEUTRALITY_TERMS`（JSON 字符串数组）传入；`lint` 与测试会按该词表扫描 `.github/`、`README.md`、`CHANGELOG.md`、`.parity/`、`.vscode/`。
 
 ## License
 

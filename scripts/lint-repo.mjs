@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { REPO_ROOT } from '../tests/helpers/test-env.mjs';
+import { buildNeutralityRules } from '../tests/helpers/neutrality.mjs';
 
 const TARGET_ROOT = process.env.LINT_REPO_ROOT
   ? path.resolve(process.env.LINT_REPO_ROOT)
@@ -10,16 +11,10 @@ const MJS_ROOTS = ['.github', 'scripts', 'tests'];
 const NEUTRALITY_SCOPES = ['.github', 'README.md', 'CHANGELOG.md', '.parity', '.vscode'];
 const NEUTRALITY_SKIP = new Set(['tests/p1-17-neutrality.test.mjs', 'scripts/lint-repo.mjs']);
 const PERSONAL_PATH_SKIP = new Set(['scripts/lint-repo.mjs', 'tests/p1-17-neutrality.test.mjs']);
-const NEUTRALITY_DENYLIST = [
-  { label: 'SC CLI', re: /SC CLI/i },
-  { label: 'VS403463', re: /VS403463/i },
-  { label: 'Microsoft Entra', re: /Microsoft Entra/i },
-  { label: 'Entra', re: /\bEntra\b/i },
-  { label: 'ssoLogin', re: /ssoLogin/i },
-  { label: 'company commit-msg', re: /公司\s*`?commit-msg/ },
-  { label: 'company internal', re: /公司内部/ },
-  { label: 'your company', re: /你公司/ }
-];
+// 内置只含通用表述；组织私有字样由本地词表提供（FMK_NEUTRALITY_TERMS 或 .neutrality-terms.local.json），
+// 词表本身不入库，避免把内部名称重新发布到公开仓库。
+const NEUTRALITY_DENYLIST = buildNeutralityRules();
+const LOCAL_TERM_COUNT = NEUTRALITY_DENYLIST.filter((rule) => rule.label.startsWith('local term')).length;
 const PERSONAL_PATH_RULES = [
   { label: 'macOS /Users/ path', re: /\/Users\// },
   { label: 'Windows C:\\Users\\ path', re: /C:\\+Users\\/i },
@@ -195,5 +190,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `lint-repo OK: ${mjsFiles.length} .mjs syntax-checked, ${jsonFiles.length} .json validated, ${scopedFiles.length} neutrality-scanned, ${trackedFiles.length} tracked files checked for .env leaks, ${personalPathFiles.length} checked for personal paths`
+  `lint-repo OK: ${mjsFiles.length} .mjs syntax-checked, ${jsonFiles.length} .json validated, ${scopedFiles.length} neutrality-scanned (${LOCAL_TERM_COUNT} local term(s)), ${trackedFiles.length} tracked files checked for .env leaks, ${personalPathFiles.length} checked for personal paths`
 );

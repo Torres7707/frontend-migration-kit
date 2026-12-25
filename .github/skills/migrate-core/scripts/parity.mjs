@@ -1607,8 +1607,12 @@ function harvestV1Rules(rules) {
 function harvestV1Diagnoses(config, rules, modulesDoc, state, ledger, assumeFixed = false) {
   let harvestedFpCount = 0;
   let adoptedModulesCount = 0;
+  let rejectedAllowedDiffCount = 0;
+  const rejectedAllowedDiffReasons = [];
+  const allowedDiffs = loadAllowedDiffs();
 
   for (const mod of modulesDoc.modules || []) {
+    let moduleRejectedAllowedDiff = false;
     const diagMdPath = path.join(PARITY_DIR, `${mod.name}-diagnosis.md`);
     const auditMdPath = path.join(PARITY_DIR, `${mod.name}-audit.md`);
     if (!fs.existsSync(diagMdPath)) continue;
@@ -1674,6 +1678,17 @@ function harvestV1Diagnoses(config, rules, modulesDoc, state, ledger, assumeFixe
         }
       }
       if (matchedVerdict && (matchedVerdict.verdict === 'EQUIVALENT' || matchedVerdict.verdict === 'ALLOWED_DIFF')) {
+        if (matchedVerdict.verdict === 'ALLOWED_DIFF') {
+          // 收编同样不得制造永久免审：ALLOWED_DIFF 必须能在 .parity/allowed-diffs.md 找到且归属当前模块
+          const diffIdMatch = matchedVerdict.evidence.match(/\bDIFF-[A-Za-z0-9_-]+\b/i);
+          const check = validateAllowedDiffId(diffIdMatch ? diffIdMatch[0] : null, mod.name, allowedDiffs);
+          if (!check.ok) {
+            moduleRejectedAllowedDiff = true;
+            rejectedAllowedDiffCount++;
+            rejectedAllowedDiffReasons.push(`[${mod.name}] ${item.id}: ${check.error}`);
+            continue;
+          }
+        }
         ledger.fingerprints[item.fp] = {
           verdict: matchedVerdict.verdict,
           module: mod.name,
@@ -1701,14 +1716,17 @@ function harvestV1Diagnoses(config, rules, modulesDoc, state, ledger, assumeFixe
     );
     const modState = state.modules[mod.name] || {};
     if (modState.status !== 'VERIFIED') {
-      modState.status = assumeFixed || hasExplicitFixed || !hasUnfixedMissingOrExtra ? 'FIXED' : 'AUDITED';
+      modState.status =
+        assumeFixed || hasExplicitFixed || (!hasUnfixedMissingOrExtra && !moduleRejectedAllowedDiff)
+          ? 'FIXED'
+          : 'AUDITED';
       modState.adoptedFromV1 = true;
       modState.lastUpdated = new Date().toISOString();
       state.modules[mod.name] = modState;
     }
   }
 
-  return { adoptedModulesCount, harvestedFpCount };
+  return { adoptedModulesCount, harvestedFpCount, rejectedAllowedDiffCount, rejectedAllowedDiffReasons };
 }
 
 // ============================================================================
@@ -1781,7 +1799,7 @@ function cmdAdopt(flags) {
 
   const state = readJson(STATE_PATH, { modules: {} });
   const ledger = readJson(LEDGER_PATH, { fingerprints: {} });
-  const { adoptedModulesCount, harvestedFpCount } = harvestV1Diagnoses(
+  const { adoptedModulesCount, harvestedFpCount, rejectedAllowedDiffCount, rejectedAllowedDiffReasons } = harvestV1Diagnoses(
     config,
     rules,
     modulesDoc,
@@ -1798,10 +1816,17 @@ function cmdAdopt(flags) {
     totalModules: modulesDoc.modules.length,
     adoptedModulesCount,
     harvestedFpCount,
+    rejectedAllowedDiffCount,
     coveredLegacyFiles: cov.coveredLegacyCount,
     totalLegacyFiles: cov.totalLegacy,
     uncoveredLegacyFiles: cov.uncoveredLegacy.length
   });
+  if (rejectedAllowedDiffCount > 0) {
+    console.warn(`⚠️ 已拒绝 ${rejectedAllowedDiffCount} 条未登记的 ALLOWED_DIFF 免审（需先在 .parity/allowed-diffs.md 登记 DIFF-xxx 且归属该模块）:`);
+    for (const reason of rejectedAllowedDiffReasons.slice(0, 20)) {
+      console.warn(`   - ${reason}`);
+    }
+  }
   console.log(`✅ 第一轮成果收编完成:`);
   console.log(`   导入模块映射: +${importedMapCount} 个（当前共 ${modulesDoc.modules.length} 个） | 继承旧脚本自定义正则: ${rulesHarvested ? '是' : '默认/已存'}`);
   console.log(`   收编已有诊断单: ${adoptedModulesCount} 个模块 | 写入无行号免审指纹: +${harvestedFpCount} 条`);

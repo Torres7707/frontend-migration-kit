@@ -463,6 +463,69 @@ test('P0-8 #4: harvestV1Diagnoses resets currentSectionVerdict on unrelated head
   }
 });
 
+test('P0-8 #5: adopt rejects unregistered ALLOWED_DIFF and keeps module AUDITED', () => {
+  const repo = initTempGitRepo({
+    'old/api.js': "export function load(axios) { axios.get('/api/items'); }\n",
+    'src/api.ts': 'export function load(axios: any) {}\n'
+  });
+  try {
+    writeBaseParity(repo.dir, {
+      modules: [{ name: 'api-mod', layer: 1, summary: 'api', oldPaths: ['old/api.js'], newPaths: ['src/api.ts'] }]
+    });
+    writeFile(repo.dir, '.parity/api-mod-diagnosis.md', [
+      '# Diagnosis',
+      '- [API-OLD-1] `/api/items` ALLOWED_DIFF 历史遗留'
+    ].join('\n') + '\n');
+
+    const res = runCli(PARITY_SCRIPT, ['adopt'], { cwd: repo.dir });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+
+    const ledger = JSON.parse(fs.readFileSync(path.join(repo.dir, '.parity/ledger.json'), 'utf8'));
+    assert.equal(
+      Object.keys(ledger.fingerprints || {}).length,
+      0,
+      'unregistered ALLOWED_DIFF must not become a permanent exemption: ' + JSON.stringify(ledger)
+    );
+    const state = JSON.parse(fs.readFileSync(path.join(repo.dir, '.parity/state.json'), 'utf8'));
+    assert.equal(state.modules['api-mod'].status, 'AUDITED');
+    assert.match(res.stdout + res.stderr, /ALLOWED_DIFF/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('P0-8 #6: adopt keeps ALLOWED_DIFF registered in allowed-diffs.md for the same module', () => {
+  const repo = initTempGitRepo({
+    'old/api.js': "export function load(axios) { axios.get('/api/items'); }\n",
+    'src/api.ts': 'export function load(axios: any) {}\n'
+  });
+  try {
+    writeBaseParity(repo.dir, {
+      modules: [{ name: 'api-mod', layer: 1, summary: 'api', oldPaths: ['old/api.js'], newPaths: ['src/api.ts'] }]
+    });
+    writeFile(repo.dir, '.parity/allowed-diffs.md', [
+      '| 编号 | 模块 | 老项目行为 | 新项目行为 | 变更原因 |',
+      '| --- | --- | --- | --- | --- |',
+      '| DIFF-001 | api-mod | old call | removed | approved |'
+    ].join('\n') + '\n');
+    writeFile(repo.dir, '.parity/api-mod-diagnosis.md', [
+      '# Diagnosis',
+      '- [API-OLD-1] `/api/items` ALLOWED_DIFF DIFF-001 已登记'
+    ].join('\n') + '\n');
+
+    const res = runCli(PARITY_SCRIPT, ['adopt'], { cwd: repo.dir });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+
+    const ledger = JSON.parse(fs.readFileSync(path.join(repo.dir, '.parity/ledger.json'), 'utf8'));
+    const entries = Object.values(ledger.fingerprints || {});
+    assert.equal(entries.length, 1, 'registered ALLOWED_DIFF should be adopted: ' + JSON.stringify(ledger));
+    assert.equal(entries[0].verdict, 'ALLOWED_DIFF');
+    assert.equal(entries[0].module, 'api-mod');
+  } finally {
+    repo.cleanup();
+  }
+});
+
 test('P0-10 & P2-2: diffByKey frequency, API url+call dedup, 2-pass .vue URL consts, .mjs scan, React callbacks, and Vuex StoreDispatch', () => {
   const repo = initTempGitRepo({
     'old/freq.js': [

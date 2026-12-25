@@ -704,7 +704,7 @@ test('parity-e2e.spec.ts passes typecheck and satisfies security, reliability, d
   assert.match(spec, /storageAllowlist/);
   assert.doesNotMatch(spec, /waitUntil:\s*['"]networkidle['"]/);
   assert.doesNotMatch(spec, /waitForLoadState\(['"]networkidle['"]\)/);
-  assert.doesNotMatch(spec, /ssologin/i);
+  // 项目专属鉴权路由不得硬编码：已由 tests/p1-17-neutrality.test.mjs 的通用守卫统一覆盖
 
   // readySelector wait must NOT swallow errors via .catch(() => {})
   const readyLines = spec.split(/\r?\n/).filter((l) => l.includes('readySelector'));

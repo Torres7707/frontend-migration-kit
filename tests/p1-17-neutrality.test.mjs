@@ -4,17 +4,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { REPO_ROOT, initTempGitRepo, runCli } from './helpers/test-env.mjs';
+import { buildNeutralityRules, findHardcodedAuthRouteLiterals } from './helpers/neutrality.mjs';
 
-const DENYLIST = [
-  { label: 'SC CLI', re: /SC CLI/i },
-  { label: 'VS403463', re: /VS403463/i },
-  { label: 'Microsoft Entra', re: /Microsoft Entra/i },
-  { label: 'Entra', re: /\bEntra\b/i },
-  { label: 'ssoLogin', re: /ssoLogin/i },
-  { label: 'company commit-msg', re: /公司\s*`?commit-msg/ },
-  { label: 'company internal', re: /公司内部/ },
-  { label: 'your company', re: /你公司/ }
-];
+// 仓库内不保留组织私有字样：内置通用规则 + 维护者本地词表（FMK_NEUTRALITY_TERMS / .neutrality-terms.local.json）
+const DENYLIST = buildNeutralityRules();
 
 test('open-source neutrality denylist has zero violations across tracked kit files', () => {
   const out = execFileSync(
@@ -43,7 +36,7 @@ test('open-source neutrality denylist has zero violations across tracked kit fil
   assert.deepEqual(violations, [], `Neutrality violations found:\n${violations.join('\n')}`);
 });
 
-test('parity.mjs e2e-init detects configured authRoutePatterns and does not hardcode /ssoLogin', () => {
+test('parity.mjs e2e-init detects configured authRoutePatterns and does not hardcode a project-specific route', () => {
   const caseA = initTempGitRepo({
     'src/auth.ts': "export const go = () => { window.location.href = '/custom-sso-entry'; };\n",
     '.parity/config.json': { legacyRoot: '../nonexistent-legacy', newRoot: 'src' },
@@ -69,7 +62,7 @@ test('parity.mjs e2e-init detects configured authRoutePatterns and does not hard
   }
 
   const caseB = initTempGitRepo({
-    'src/page.ts': "export const jump = () => { window.location.href = '/ssoLogin'; };\n",
+    'src/page.ts': "export const jump = () => { window.location.href = '/unlisted-idp-entry'; };\n",
     '.parity/config.json': { legacyRoot: '../nonexistent-legacy', newRoot: 'src' }
   });
   const outDirB = fs.mkdtempSync(path.join(path.dirname(caseB.dir), 'fmk-e2e-'));
@@ -84,7 +77,7 @@ test('parity.mjs e2e-init detects configured authRoutePatterns and does not hard
       fs.readFileSync(path.join(caseB.dir, '.parity/e2e-auth-profile.json'), 'utf8')
     );
     assert.equal(profile.needsAuth, false);
-    assert.ok(!profile.authRoutes.some((r) => /ssoLogin/i.test(r)), `Unexpected ssoLogin in ${JSON.stringify(profile.authRoutes)}`);
+    assert.ok(!profile.authRoutes.some((r) => r.includes('unlisted-idp-entry')), `Unexpected unlisted route in ${JSON.stringify(profile.authRoutes)}`);
     assert.deepEqual(profile.mechanisms, ['none']);
   } finally {
     fs.rmSync(outDirB, { recursive: true, force: true });
@@ -92,7 +85,7 @@ test('parity.mjs e2e-init detects configured authRoutePatterns and does not hard
   }
 });
 
-test('legacy-prober reads configured authRoutePatterns and does not hardcode /ssoLogin', () => {
+test('legacy-prober reads configured authRoutePatterns and does not hardcode a project-specific route', () => {
   const caseA = initTempGitRepo({
     'legacy-app/package.json': { name: 'legacy-app', dependencies: { react: '18.0.0' } },
     'legacy-app/src/index.js': "export function authRedirect() { window.location.assign('/custom-sso-entry'); }\n",
@@ -117,7 +110,7 @@ test('legacy-prober reads configured authRoutePatterns and does not hardcode /ss
 
   const caseB = initTempGitRepo({
     'legacy-app/package.json': { name: 'legacy-app', dependencies: { react: '18.0.0' } },
-    'legacy-app/src/index.js': "export function authRedirect() { window.location.assign('/ssoLogin'); }\n"
+    'legacy-app/src/index.js': "export function authRedirect() { window.location.assign('/unlisted-idp-entry'); }\n"
   });
   try {
     const res = runCli(
@@ -272,3 +265,45 @@ test('scripts/lint-repo.mjs rejects hardcoded personal paths in tracked files', 
     repo.cleanup();
   }
 });
+test('scripts/lint-repo.mjs honours locally supplied neutrality terms', () => {
+  const repo = initTempGitRepo({
+    'README.md': '# kit\n\nInternal portal: AcmeInternalPortal\n'
+  });
+  try {
+    const fail = runCli('scripts/lint-repo.mjs', [], {
+      cwd: repo.dir,
+      env: { LINT_REPO_ROOT: repo.dir, FMK_NEUTRALITY_TERMS: JSON.stringify(['AcmeInternalPortal']) }
+    });
+    assert.equal(fail.status, 1, `Expected lint-repo failure, got status=${fail.status}\nstdout=${fail.stdout}\nstderr=${fail.stderr}`);
+    assert.match(fail.stderr, /\[neutrality\] README\.md:3 \(local term #1\)/);
+
+    const pass = runCli('scripts/lint-repo.mjs', [], {
+      cwd: repo.dir,
+      env: { LINT_REPO_ROOT: repo.dir }
+    });
+    assert.equal(pass.status, 0, `Expected lint-repo success without local terms: ${pass.stderr}`);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('kit scripts hardcode no project-specific auth route literal', () => {
+  const files = execFileSync('git', ['ls-files', '--', '.github/skills/migrate-core/scripts'], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8'
+  })
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  assert.ok(files.length > 0, 'Expected kit script files to scan');
+
+  const violations = [];
+  for (const rel of files) {
+    const text = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+    for (const literal of findHardcodedAuthRouteLiterals(text)) {
+      violations.push(`${rel}: ${literal}`);
+    }
+  }
+  assert.deepEqual(violations, [], `Hardcoded auth route literals found:\n${violations.join('\n')}`);
+});
+

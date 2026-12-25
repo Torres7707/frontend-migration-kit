@@ -22,3 +22,6 @@ node_modules/
 .parity/golden/
 .parity/auth.json
 .parity/auth-session.json
+
+# 本地开源中性化词表（组织私有字样不入库）
+.neutrality-terms.local.json

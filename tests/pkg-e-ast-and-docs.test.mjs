@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { REPO_ROOT, resolveTypeScript } from './helpers/test-env.mjs';
+import { buildNeutralityRules } from './helpers/neutrality.mjs';
 import {
   parseVueSfc,
   extractVuexEffects,
@@ -764,16 +765,8 @@ test('docs cover bootstrap, audit/recheck, reuse, adapters, execute, map, fix, a
 });
 
 test('zero P1-17 banned terms reintroduced across .github and README.md', () => {
-  const denylist = [
-    /SC CLI/i,
-    /VS403463/i,
-    /Microsoft Entra/i,
-    /\bEntra\b/i,
-    /ssoLogin/i,
-    /公司\s*`?commit-msg/,
-    /公司内部/,
-    /你公司/
-  ];
+  // 组织私有字样不在仓库内硬编码，改由内置通用规则 + 维护者本地词表提供
+  const denylist = buildNeutralityRules().map((rule) => rule.re);
   const files = execFileSync('git', ['ls-files', '--', '.github', 'README.md'], {
     cwd: REPO_ROOT,
     encoding: 'utf8'
