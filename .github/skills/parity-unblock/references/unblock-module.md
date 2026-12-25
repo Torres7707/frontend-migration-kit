@@ -50,7 +50,7 @@
 3. 门禁全绿后：
    - 运行 `git status --short`，若存在改动则仅显式 `git add` 本模块源码、联动共享底座文件与单测文件（**严禁 `git add .`**，严禁暂存 `.parity/` 过程文件）；
    - 按 `recentCommitSubjects` 所示仓库提交规范执行本地 commit（**严禁 `--no-verify`、严禁 `git push`**）；
-   - 若本次为 `commit-msg` hook 鉴权再次失败（如 SSO / Entra / `VS403463` / `403`）导致无法提交，立即保留修改运行：
+   - 若本次为 `commit-msg` hook 鉴权再次失败（如 SSO / OIDC / IdP / 401/403 鉴权失败）导致无法提交，立即保留修改运行：
      ```bash
      node .github/skills/migrate-core/scripts/parity.mjs quarantine <模块名> --auth-blocked --reason 'AUTH_BLOCKED: commit-msg hook 鉴权失败: <报错>'
      ```

@@ -115,7 +115,7 @@ function isLoginLikeRoute(urlOrPath: string, authRoutes: string[]): boolean {
     pathname = new URL(urlOrPath).pathname;
   } catch {}
   const lower = pathname.toLowerCase();
-  const candidates = [...new Set([...authRoutes, '/login', '/ssologin', '/signin', '/oauth/authorize'])];
+  const candidates = [...new Set([...authRoutes, '/login', '/signin', '/oauth/authorize', '/sso'])];
   return candidates.some((r) => {
     const nr = r.toLowerCase();
     return nr && (lower === nr || lower.startsWith(`${nr}/`) || lower.startsWith(`${nr}?`));
