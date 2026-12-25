@@ -20,7 +20,7 @@
    - 严禁 `skip` 或 mock 被测函数本身，严禁出现“零测试通过”。
 4. 门禁校验（遵从 `typecheckCmd` + 定向单测 + 防连坐铁律）：
    - 类型检查：按 `.parity/config.json` / `.migrate/exemplar-profile.json` 的 `typecheckCmd` 执行（如有 TS，如 `npx tsc --noEmit`）；
-   - 定向单测（严禁使用跳过测试的空跑参数，必须核验实际通过测试数 > 0；桥接 `.parity/` 后亦可运行 `node .github/skills/migrate-core/scripts/parity.mjs run-tests <模块名>`）：
+   - 定向单测（严禁使用跳过测试的空跑参数，必须核验实际通过测试数 > 0；桥接 `.parity/` 后亦可运行 `node .github/skills/migrate-core/scripts/parity.mjs run-tests <模块名> --cmd '<定向单测命令>'`，**必须显式传测试命令**，脚本不会自动读取 `.parity/config.json` 的 `unitTest.runCmd`）：
      - Open-WC：`npx web-test-runner <本模块测试文件...>`
      - Jest：`npx jest --findRelatedTests <改动文件...>`（以及本模块直接对应的 `*.test.*`）
      - Vitest：`npx vitest related --run <改动文件...>`（以及本模块直接对应的 `*.test.*`）

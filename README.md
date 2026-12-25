@@ -6,7 +6,7 @@
 
 原生覆盖 **React / Vue / Open Web Components（含基于 `open-wc` / Lit 定制的团队内部框架）**，重点打磨 **`Vue → Open-WC`** 与 **`React → Open-WC`** 两条迁移动线；整合升级自 `copilot-migration-parity`（`v2.5.1`）。
 
-> 第一次接触？直接看下面的「快速开始（8 步）」。文档里的命令都在 bash 下真实跑通过（示例项目 `shop-app`：老分支 `legacy` → 新分支 `main`，6 个模块全部迁完并封板）；没验证过的部分都逐条标注了「未在本次验证」。
+> 第一次接触？直接看下面的「快速开始（步骤 0~8）」。本文命令大多在 bash 下真实跑通过（示例项目 `shop-app`：老分支 `legacy` → 新分支 `main`，6 个模块全部迁完并封板）；没验证过的部分都逐条标注了「未在本次验证」，汇总见步骤 8 的「本文档的验证状态」。
 
 ---
 
@@ -46,6 +46,7 @@
 | **底座（bootstrap）** | 新项目的最小可编译骨架：`typecheck` + 单测 + `build` 全绿并已提交 |
 | **对账（parity）** | 新旧两边 AST 双向比对，产出疑点清单 |
 | **疑点 ID** | 报告里每条差异的唯一编号（如 `EFF-OLD-1`、`DEC-NEW-1`），诊断与核销都按它走 |
+| **判定词（verdict）** | 登记诊断时每条疑点的结论，只能是四选一：`MISSING`（老有新无，漏逻辑了）、`EXTRA`（新有老无，多写了）、`EQUIVALENT`（写法不同但行为等价）、`ALLOWED_DIFF`（已在 `.parity/allowed-diffs.md` 登记 `diffId` 的合法差异） |
 | **封板（VERIFIED）** | 模块通过独立裁判复审后的终态 |
 | **独立裁判（`RUN_RECHECK`）** | 与修复者**不同会话 / 子代理**的复审者，只判定通过或打回，不改业务代码 |
 | **白名单差异** | 人工确认允许保留的行为差异，登记在 `.parity/allowed-diffs.md` 并带 `diffId` |
@@ -53,7 +54,7 @@
 
 ---
 
-## 快速开始（8 步）
+## 快速开始（步骤 0~8）
 
 约定：示例项目叫 `shop-app`，同一个 Git 仓库两条分支——老分支 `legacy`（React 16 + Redux + Webpack 4）、新分支 `main`（React 18 + TS + Vite）。目录长这样：
 
@@ -66,20 +67,23 @@ workspace/
 
 ### 步骤 0：前置准备
 
-**做什么**：确认本机环境，想清楚 AI 助手怎么加载套件指令。
+**做什么**：确认本机环境，把本套件仓库 clone 到目标项目同级目录，想清楚 AI 助手怎么加载套件指令。
 
-**在哪执行**：任意目录。
+**在哪执行**：版本号检查与 clone 在任意目录；后面两条查命令的 CLI **必须在已装好套件的项目根目录**（或本套件仓库根目录）执行，否则会报 `Error: Cannot find module '.../.github/skills/migrate-core/scripts/migrate.mjs'`。
 
 **命令**：
 
 ```bash
-node --version   # 需要 Node.js 18 及以上（本次走查在 Node v26 / npm 11 上验证）
+node --version   # 本次走查在 Node v26 / npm 11 上验证；最低支持版本未在本次验证
 git --version
+
+# 把本套件 clone 到与目标项目同级的目录（步骤 2 要从这里复制 .github/）
+git clone <本仓库地址> frontend-migration-kit
 ```
 
-**应该看到**：两个版本号正常打印。
+**应该看到**：两个版本号正常打印；`frontend-migration-kit/` 目录出现在当前目录。
 
-**看到别的说明**：`node` 找不到 → 先装 Node.js；`git` 找不到 → 先装 git。
+**看到别的说明**：`node` 找不到 → 先装 Node.js；`git` 找不到 → 先装 git；`fatal: destination path 'frontend-migration-kit' already exists` → 已经 clone 过，直接用。
 
 还需要知道三件事：
 
@@ -146,8 +150,26 @@ cp ../frontend-migration-kit/.parity/allowed-diffs.example.md .parity/allowed-di
 cat >> .gitignore <<'EOF'
 node_modules/
 dist/
-.migrate/
-.parity/
+.migrate/tmp-*
+.migrate/dependency-dag.json
+.migrate/*-profile.json
+.migrate/migration-blueprint.json
+.migrate/state.json
+.migrate/history.jsonl
+.parity/*-audit.md
+.parity/*-diagnosis.md
+.parity/*-recheck.md
+.parity/e2e-report.md
+.parity/preflight-report.md
+.parity/e2e-auth-profile.json
+.parity/tmp-*
+.parity/snapshots/
+.parity/diagnosis/
+.parity/quarantine/
+.parity/har/
+.parity/golden/
+.parity/auth.json
+.parity/auth-session.json
 EOF
 
 # 3) 提交套件（本套件严禁 git add . / git add -A，请显式列文件）
@@ -155,13 +177,13 @@ git add .gitignore .github .vscode
 git commit -m 'chore: install frontend-migration-kit skills'
 ```
 
-（想把 `.parity/SUMMARY.md`、`.parity/allowed-diffs.md` 纳入版本管理的话，别整目录忽略，改成按本仓库 `.gitignore` 的粒度逐条忽略过程产物，详见下方「6 步全生命周期使用指南」。）
+上面的 `.gitignore` 只忽略过程产物，**保留了 `.parity/allowed-diffs.md`、`.parity/SUMMARY.md`、`.parity/config.json` 等需要入库或交接的文件**，与下方「6 步全生命周期使用指南」的要求一致。图省事的话也可以直接写 `.migrate/` 和 `.parity/` 整目录忽略，但那样 `.parity/allowed-diffs.md`（白名单差异）就不会进版本管理，团队协作时不建议。
 
 **应该看到**：`git status --short` 输出为空（工作区干净）。
 
 **看到别的说明**：
 
-- 还有 `?? .github/...`、`?? .vscode/settings.json` → 套件没提交，`wave-next` 会报 `DIRTY_WORKSPACE_ALERT`。
+- 还有 `?? .github/...`、`?? .vscode/settings.json` → 套件没提交。探测完成之后 `wave-next` 会报 `DIRTY_WORKSPACE_ALERT`（探测之前它先返回 `RUN_PROBE_EXEMPLAR`，见步骤 5）。
 - 还有 `?? node_modules/...`、`?? dist/...` → `.gitignore` 没写或没生效。
 
 **别忘了把单测范围限定到业务源码**（已验证的坑）：套件自带的 `.github/skills/migrate-core/scripts/parity-e2e.spec.ts` 会被测试框架扫到，它依赖业务项目没装的 `@playwright/test`，整个测试套件直接变红：
@@ -193,7 +215,7 @@ node .github/skills/migrate-core/scripts/migrate.mjs probe-legacy --dir ../legac
 node .github/skills/migrate-core/scripts/migrate.mjs plan --mode strict-parity --strategy auto
 ```
 
-**应该看到**（已验证，真实输出节选）：
+**应该看到**（真实输出节选，三条命令都在本次走查里跑过）：
 
 ```text
 ✅ 标杆新项目探测完成 -> .migrate/exemplar-profile.json & .migrate/exemplar-playbook.md
@@ -206,9 +228,10 @@ node .github/skills/migrate-core/scripts/migrate.mjs plan --mode strict-parity -
 
 **看到别的说明**：
 
-- 探测不到技术栈 / 文件数为 0 → `--dir` 指错目录（老项目要指到 `../legacy-ref`，不是它的 `src`）。
+- `❌ 未找到标杆新项目目录: ../exemplar-app` / `❌ 未找到老项目目录: ../nope` → `--dir` 指向的目录不存在，检查路径（已验证）。没有独立标杆时把第一条命令换成 `probe-exemplar --dir .`，用目标新项目自己当标杆。
+- `技术栈: vanilla | 文件: 0 | 模块: 0` → 目录存在但里面没有源码，`--dir` 指错层级了。老项目可以指到 `../legacy-ref`（仓库根），也可以指到 `../legacy-ref/src`，两者都能探测成功。
 - `.migrate/exemplar-playbook.md` 里写「未自动匹配到样板文件」→ 标杆是空骨架，见步骤 1 的说明。
-- 本次走查用目标新项目自身当标杆（`--dir .`）验证了 `probe-exemplar`；**用 `../exemplar-app` 这个推荐姿势未在本次验证**。
+- 上面「应该看到」的输出节选来自本次走查的 `--dir .`（目标新项目自身当标杆）；**用 `../exemplar-app` 这个推荐姿势未在本次验证**。
 
 打开 `.migrate/migration-blueprint.md`：**蓝图里列出的高风险老包（`riskyLegacyPackages`）需要你一次性拍板**——换成什么新包、还是保留。工具不会替你决定。
 
@@ -285,13 +308,26 @@ node .github/skills/migrate-core/scripts/migrate.mjs mark-migrated constants-api
 ✅ [constants-api] 已标记为 MIGRATED，并已同步至 .parity/modules.json，下一步进入 parity 校验！
 ```
 
-`wave-next --json` 会明确告诉你下一步是 `RUN_BOOTSTRAP` / `RUN_MIGRATE_MODULE` / `RUN_PARITY_VERIFY` / `ALL_MIGRATED`，并带上 `referenceDoc`（该读哪份子代理手册）。
+`wave-next --json` 会明确告诉你下一步是什么，并带上 `referenceDoc`（该读哪份子代理手册）。已验证会出现的 `action`（按流程顺序）：
+
+| `action` | 含义 | 怎么办 |
+| --- | --- | --- |
+| `RUN_PROBE_EXEMPLAR` | 还没探测标杆（**探测门禁优先于脏工作区门禁**，所以装完套件第一次跑就是它） | 回步骤 3 跑 `probe-exemplar` |
+| `RUN_PROBE_LEGACY` | 标杆探测完了，老项目还没探测 | 回步骤 3 跑 `probe-legacy` |
+| `RUN_PLAN` | 两侧都探测完了，蓝图还没生成 | 回步骤 3 跑 `plan` |
+| `DIRTY_WORKSPACE_ALERT` | 工作区有未提交 / 未忽略文件 | 提交或补 `.gitignore` 后重跑 |
+| `RUN_BOOTSTRAP` | 底座还没登记 | 回步骤 4 搭底座 + `bootstrap-done` |
+| `RUN_MIGRATE_MODULE` | 领一个模块迁移 | 下面的 `start-migrate` 流程 |
+| `RUN_PARITY_VERIFY` | 模块迁完了，该对账 | 步骤 6 |
+| `ALL_MIGRATED` | 全部模块迁完并封板 | 步骤 7 出报告 |
+
+（另有两个异常态：`BOOTSTRAP_BLOCKED` 底座登记了失败、`DEPENDENCY_BLOCKED` 上游模块没封板。）
 
 **看到别的说明**：
 
 - `❌ Module "store-cart" is not eligible for codemod (requires codemodEligible === true && wave === 0)` → **正常**：`codemod` 只服务 Wave 0 且标记为 `codemodEligible` 的纯逻辑模块，其它模块直接由 AI 写。
 - `❌ DEPENDENCY_BLOCKED: 模块 [pages-cartpage] 的前置依赖尚未 VERIFIED: comp-cartitem` → **正常**：上游模块还没封板，按 `wave-next` 给的顺序来。
-- `DIRTY_WORKSPACE_ALERT` → 工作区有未提交 / 未忽略的文件，先提交或补 `.gitignore`。
+- `DIRTY_WORKSPACE_ALERT` → 工作区有未提交 / 未忽略的文件，先提交或补 `.gitignore`（注意：探测没做完之前不会报这个，而是报 `RUN_PROBE_EXEMPLAR` / `RUN_PROBE_LEGACY` / `RUN_PLAN`）。
 
 ### 步骤 6：对账 → 修复 → 独立裁判封板
 
@@ -305,11 +341,17 @@ node .github/skills/migrate-core/scripts/migrate.mjs mark-migrated constants-api
 # 1) 生成对账清单
 node .github/skills/migrate-core/scripts/parity.mjs audit utils-request
 # 2) 打开 .parity/utils-request-audit.md 逐条判定，把结论写成 JSON 后登记诊断
+#    JSON 是一个数组，每条对应一个疑点 ID：
+#    [{ "id": "DEC-OLD-1", "verdict": "MISSING", "evidence": "老 request.js:10 判断 token，新实现没有", "plan": "补回 token 判断" }]
+#    verdict 只能是 MISSING / EXTRA / EQUIVALENT / ALLOWED_DIFF；
+#    判 ALLOWED_DIFF 必须再加 "diffId"，且该 diffId 已在 .parity/allowed-diffs.md 登记。
+#    完整格式见 .github/skills/migration-parity/references/worker-audit.md 步骤 2。
 node .github/skills/migrate-core/scripts/parity.mjs diagnose utils-request --input .parity/tmp-diagnosis-batch.json
+# 3) 100% 疑点 ID 覆盖硬门禁：漏了任何一条 ID 都会失败，补齐后重跑
 node .github/skills/migrate-core/scripts/parity.mjs verify-diagnosis utils-request
-# 3) 进入修复
+# 4) 进入修复
 node .github/skills/migrate-core/scripts/parity.mjs start-fix utils-request
-# 4) AI 按老分支 1:1 修复 + 补单测 + 显式 git add + 本地 commit，然后跑定向单测留回执
+# 5) AI 按老分支 1:1 修复 + 补单测 + 显式 git add + 本地 commit，然后跑定向单测留回执
 node .github/skills/migrate-core/scripts/parity.mjs run-tests utils-request --cmd 'npx vitest related --run src/utils/request.tsx src/utils/request.test.ts'
 node .github/skills/migrate-core/scripts/parity.mjs mark-fixed utils-request
 ```
@@ -328,7 +370,7 @@ node .github/skills/migrate-core/scripts/parity.mjs mark-verified utils-request
 ✅ 对账清单已生成: .parity/utils-request-audit.md
    总活跃疑点: 3 | 已增量保存: 0 | 剩余待判: 3
 ✅ [utils-request] 100% 疑点 ID 核销校验通过 -> .parity/utils-request-diagnosis.md
-✅ [utils-request] 测试通过 (2 passed)，回执已写入 .parity/snapshots/utils-request-test-receipt.json
+✅ [utils-request] 测试通过 (3 passed)，回执已写入 .parity/snapshots/utils-request-test-receipt.json
 ✅ [utils-request] 已标记为 FIXED（最新 commit: 95bb68f），下一步将由独立裁判执行 recheck 交叉复审。
 ✅ 极速二轮复审单已生成: .parity/utils-request-recheck.md
 🎉 [utils-request] 已通过独立交叉验证，正式封板 VERIFIED！
@@ -350,6 +392,7 @@ node .github/skills/migrate-core/scripts/parity.mjs mark-verified utils-request
 - `audit` 直接报 `✅ [constants-api] 零待查疑点...已标记为 FIXED 等待独立裁判 RUN_RECHECK 复审封板` → **正常**：零疑点模块也要过独立裁判，不能自己盖章。
 - `recheck` 输出末尾带 `⚠️ 修复 diff 已截断，待补读文件: ...` → 裁判**必须**把列出的文件逐个 `git diff` / `git show` 补读完再裁决。
 - `mark-verified` 报缺少单测回执 → 先跑 `run-tests`（带 `--cmd` 或 `--`），且实际通过测试数必须 > 0。
+- `mark-verified` 报「recheck 快照已过期」或「单测回执校验失败: head=... (期望 ...)」→ `recheck` / `run-tests` 之后又有了新 commit，回执和快照对不上当前 HEAD。**正确顺序是：`recheck` → `run-tests` → `mark-verified`，中间不要再插任何提交**；插了就重跑一遍这两条。
 - `run-tests` 报用法错误 → **必须带命令参数**，脚本**不会**自动读 `.parity/config.json` 里的 `unitTest.runCmd`：
 
   ```text
@@ -357,6 +400,7 @@ node .github/skills/migrate-core/scripts/parity.mjs mark-verified utils-request
   ```
 
   `--cmd` 不走 shell，含 `; & | ^ ( ) < > % !`、`$(`、反引号或换行会被拒绝；需要更复杂的命令就写个脚本文件，再用 `-- <argv...>` 传参。（缺参数的用法报错已验证；元字符拒绝来自实现，本次走查未触发。）
+  ⚠️ 本文档所有命令里的 `<模块名>`、`<文件...>`、`<typescript 模块路径>` 都是**占位符**，必须换成真实值——`<` `>` 本身就在被拒绝的元字符里，照抄会被脚本直接拒掉。
 - 裁判发现问题就打回：`node .github/skills/migrate-core/scripts/parity.mjs reopen <模块名> --reason '<精确到 文件:行号 的偏差>'`（本次走查真实用过一次，见下方完整示例）。
 
 **报告不是全部**：AST 只看分支 / API / 副作用 / 事件。纯配置、常量类差异（例如新代码多写了一个 `timeout: 30000`）**不会**被 `audit` 抓到——本次走查里这个差异最终是在修复阶段读 `git diff` 时按老分支删掉的。所以修复与复审阶段必须真的读 diff。
@@ -438,7 +482,7 @@ sh: webpack-dev-server: command not found
 
 #### 本文档的验证状态
 
-**已验证**（真实跑过）：两个 CLI 的全部子命令用法；`migrate.mjs` 的 `probe-exemplar` / `probe-legacy` / `plan` / `status` / `wave-next` / `start-migrate` / `codemod` / `mark-migrated` / `bootstrap-done` / `report`；`parity.mjs` 的 `init` / `verify-map`（含 `--strict-new`）/ `next` / `status` / `audit` / `diagnose` / `verify-diagnosis` / `start-fix` / `mark-fixed` / `recheck` / `run-tests` / `mark-verified` / `reopen` / `dirty-check` / `report` / `unblock-plan` / `preflight` / `e2e-init` / `e2e-run`（只验证到「老服务起不来 → 退出码 4」）。示例规模：6 个模块全部迁完并封板。
+**已验证**（真实跑过）：两个 CLI 的子命令清单与下列子命令的用法；`migrate.mjs` 的 `probe-exemplar` / `probe-legacy` / `plan` / `status` / `wave-next` / `start-migrate` / `codemod` / `mark-migrated` / `bootstrap-done` / `report`；`parity.mjs` 的 `init` / `verify-map`（含 `--strict-new`）/ `next` / `status` / `audit` / `diagnose` / `verify-diagnosis` / `start-fix` / `mark-fixed` / `recheck` / `run-tests` / `mark-verified` / `reopen` / `dirty-check` / `report` / `unblock-plan` / `preflight` / `e2e-init` / `e2e-run`（只验证到「老服务起不来 → 退出码 4」）。示例规模：6 个模块全部迁完并封板。
 
 **未在本次验证**（不要当成本文已经替你验过）：
 
@@ -446,6 +490,8 @@ sh: webpack-dev-server: command not found
 - 各家 AI 编程助手界面里加载 `.github/prompts/*.prompt.md` 或 `.github/skills/*/SKILL.md` 的具体点击路径。
 - `/parity-unblock` 的真实清障流程（本次 `unblock-plan` 返回 0 个阻塞模块）。
 - Windows 环境；Vue / Open-WC 栈的迁移（本次只验证了 React → React）。
+- `parity.mjs` 的 `quarantine` / `restore-patch` / `retry` / `sync-legacy` / `adopt` / `init --round1-fixed`，以及 `migrate.mjs` 的 `block-module` / `bootstrap-fail`（子命令存在，但本次走查没有触发它们的真实场景）。
+- `parity.mjs preflight` 修复 HIGH / MEDIUM 隐患的流程（本次扫描结果为 0 条 HIGH / MEDIUM）。
 
 ---
 
@@ -475,26 +521,21 @@ git add .gitignore .github .vscode
 git commit -m 'chore: install frontend-migration-kit skills'
 ```
 
-这一步之前直接跑 `wave-next` 会被脏工作区挡住：
+装完套件第一次问「现在该干什么」，它先要你探测标杆（**探测门禁优先于脏工作区门禁**）：
 
 ```text
 $ node .github/skills/migrate-core/scripts/migrate.mjs wave-next --json
-{ "action": "DIRTY_WORKSPACE_ALERT",
-  "dirtyFiles": [ "?? .github/copilot-instructions.md", "?? .vscode/settings.json", "?? node_modules/.bin/tsc" ] }
+{ "action": "RUN_PROBE_EXEMPLAR",
+  "message": "尚未探测标杆新项目，请先运行 /migrate-probe-exemplar 或 migrate.mjs probe-exemplar --dir <标杆目录>。" }
 ```
 
-提交完就通了：
+探测与蓝图（三条都跑完，`wave-next` 才会往下走）：
 
 ```text
-$ node .github/skills/migrate-core/scripts/migrate.mjs wave-next --json
-{ "action": "RUN_BOOTSTRAP", "route": "react -> react", "strategy": "parallel-branch", "exemplarDir": ".",
-  "referenceDoc": ".github/skills/migrate-execute/references/worker-bootstrap.md",
-  "message": "请按标杆画像搭好最小可编译新底座（typecheck + test + build 全绿）并调用 migrate.mjs bootstrap-done。" }
-```
+$ node .github/skills/migrate-core/scripts/migrate.mjs probe-exemplar --dir .
+✅ 标杆新项目探测完成 -> .migrate/exemplar-profile.json & .migrate/exemplar-playbook.md
+   技术栈: react | 构建: vite | 单测: vitest | 标签前缀: 无
 
-探测与蓝图：
-
-```text
 $ node .github/skills/migrate-core/scripts/migrate.mjs probe-legacy --dir ../legacy-ref
 ✅ 老项目探测与依赖 DAG 生成完成 -> .migrate/legacy-profile.json & .migrate/legacy-summary.md
    技术栈: react | 文件: 6 | 模块: 6 | 循环依赖: 0
@@ -502,6 +543,23 @@ $ node .github/skills/migrate-core/scripts/migrate.mjs probe-legacy --dir ../leg
 $ node .github/skills/migrate-core/scripts/migrate.mjs plan --mode strict-parity --strategy auto
 ✅ 双源迁移蓝图已生成 -> .migrate/migration-blueprint.md
    路线: react -> react | 策略: parallel-branch | 波次模块: 6 | 风险老包: 5
+```
+
+如果这时工作区还脏（套件没提交、`node_modules/` 没忽略），`wave-next` 才会报脏文件：
+
+```text
+$ node .github/skills/migrate-core/scripts/migrate.mjs wave-next --json
+{ "action": "DIRTY_WORKSPACE_ALERT",
+  "dirtyFiles": [ "?? .github/copilot-instructions.md", "?? .vscode/settings.json", "?? node_modules/.bin/tsc" ] }
+```
+
+提交干净之后，它就让你去搭底座：
+
+```text
+$ node .github/skills/migrate-core/scripts/migrate.mjs wave-next --json
+{ "action": "RUN_BOOTSTRAP", "route": "react -> react", "strategy": "parallel-branch", "exemplarDir": ".",
+  "referenceDoc": ".github/skills/migrate-execute/references/worker-bootstrap.md",
+  "message": "请按标杆画像搭好最小可编译新底座（typecheck + test + build 全绿）并调用 migrate.mjs bootstrap-done。" }
 ```
 
 `.migrate/legacy-summary.md` 里能看到波次是怎么切出来的：
@@ -601,7 +659,9 @@ $ node .github/skills/migrate-core/scripts/parity.mjs report
 
 | 现象 | 原因 | 怎么办 |
 | --- | --- | --- |
-| `wave-next` 返回 `DIRTY_WORKSPACE_ALERT` | 工作区有未提交或未忽略文件（`.github/`、`.vscode/settings.json`、`node_modules/`、`dist/`） | 补 `.gitignore`（`node_modules/`、`dist/`、`.migrate/`、`.parity/`），显式 `git add` + commit 套件后重跑 |
+| `wave-next` 返回 `DIRTY_WORKSPACE_ALERT` | 工作区有未提交或未忽略文件（`.github/`、`.vscode/settings.json`、`node_modules/`、`dist/`） | 补 `.gitignore`（`node_modules/`、`dist/`、`.migrate/`、`.parity/` 过程产物），显式 `git add` + commit 套件后重跑。注意探测没做完之前不会报这个，先报 `RUN_PROBE_EXEMPLAR` / `RUN_PROBE_LEGACY` / `RUN_PLAN` |
+| `wave-next` 返回 `RUN_PROBE_EXEMPLAR` / `RUN_PROBE_LEGACY` / `RUN_PLAN` | 对应探测或蓝图还没跑（已验证） | 回步骤 3 依次跑 `probe-exemplar` → `probe-legacy` → `plan` |
+| `mark-verified` 报「recheck 快照已过期」或「单测回执校验失败: head=...」 | `recheck` / `run-tests` 之后又有了新 commit | 按 `recheck` → `run-tests` → `mark-verified` 的顺序重跑一遍，中间不要插提交 |
 | 复制 `.github` 后单测全红：`Failed to load url @playwright/test` | 套件自带的 `parity-e2e.spec.ts` 被测试框架扫到，而业务项目没装 `@playwright/test` | 把测试范围限定到业务源码（Vitest：`test.include: ['src/**/*.{test,spec}.{ts,tsx}']`） |
 | `bootstrap-done` 报「底座仍有未提交文件」 | 底座没提交干净（改动、构建产物、新增测试文件） | 显式 `git add` + commit；`dist/` 忘了忽略就先补 `.gitignore` |
 | `run-tests` 报 `❌ 用法: parity.mjs run-tests <module> --cmd '<command>' ...` | 脚本**不会**自动读 `.parity/config.json` 的 `unitTest.runCmd`，必须显式给命令 | 写成 `run-tests <模块名> --cmd 'npx vitest related --run <文件...>'`，或 `-- <argv...>` |
@@ -655,7 +715,7 @@ node .github/skills/migrate-core/scripts/parity.mjs report
 - `init` 生成的 `.parity/modules.json` 是**空的**（`"modules": []`），必须按 `.github/skills/migration-parity/references/worker-map.md` 的 3 层结构补齐映射（`layer 3` 请求与公共服务 / `layer 2` 状态与业务逻辑 / `layer 1` 页面与业务模块），`verify-map` 才会通过。
 - 老文件 100% 覆盖是硬门禁；纯技术淘汰文件写进 `deprecatedOldFiles`；新分支的纯框架入口文件写进 `ignoredNewFiles`（`--strict-new` 会严检未归属新文件）。
 - `.parity/project-rules.json` 的 `adapted` 置为 `true` 之后，`next` 才会走到 `ALL_DONE`。
-- **不要重复 `init`**：已有 `.parity/` 的项目再 `init` 会重写 config，分叉基线被重置为全量对比。要收编第一轮遗留成果请用 `adopt` 或 `init --round1-fixed`。
+- **不要重复 `init`**：已有 `.parity/` 的项目再 `init` 会重写 config，分叉基线被重置为全量对比。要收编第一轮遗留成果请用 `adopt` 或 `init --round1-fixed`（**这两个用法未在本次验证**）。
 - 修完模块后同样走 `mark-fixed` → **独立会话** `recheck` + `run-tests --cmd '...'` → `mark-verified`，规则与步骤 6 完全一致。
 
 ---
@@ -684,6 +744,9 @@ git init
 cp .vscode/settings.migration.example.json .vscode/settings.json
 
 # 2) 在老项目仓库上创建只读参考 worktree（不要直接在目标新仓库里对老分支跑 worktree add）
+#    注：这句话针对「老项目是另一个仓库」的情况。**同一个仓库两条分支**时，
+#    老仓库就是目标新仓库本身，直接 `git -C <目标新项目> worktree add ../legacy-ref <老分支名>`，
+#    详见上方「步骤 1：准备老代码和新代码」。
 git -C <old-repo> worktree add <abs-legacy-ref> <老项目分支名>
 ```
 

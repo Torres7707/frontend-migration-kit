@@ -11,7 +11,7 @@
 2. 以 `../legacy-ref` 为**唯一业务行为基准**对照新分支源码定位根因：
    - 若差异属于经人工审批的有意偏离，必须先核对 `.parity/allowed-diffs.md`（存在合法 `diffId` 方可登记豁免）；
    - 否则在新分支修复真实回归（严禁修改老分支参考代码，严禁为了绕过失败修改 E2E 断言）。
-3. 补齐或更新覆盖该回归点的定向单测，并通过 `node .github/skills/migrate-core/scripts/parity.mjs run-tests <模块名>` 运行（兼容 `@web/test-runner` / Jest / Vitest；实际通过测试数必须 > 0，严禁空跑测试参数）。若 `.parity/config.json` 配有 `typecheckCmd` / `buildCmd`，一并执行确保通过。
+3. 补齐或更新覆盖该回归点的定向单测，并通过 `node .github/skills/migrate-core/scripts/parity.mjs run-tests <模块名> --cmd '<定向单测命令>'` 运行（**必须显式传测试命令**，脚本不会自动读取 `.parity/config.json` 的 `unitTest.runCmd`；也可写成 `run-tests <模块名> -- <argv...>`；兼容 `@web/test-runner` / Jest / Vitest；实际通过测试数必须 > 0，严禁空跑测试参数）。若 `.parity/config.json` 配有 `typecheckCmd` / `buildCmd`，一并执行确保通过。
 4. 显式 `git add <源码与单测文件...>`（严禁 `git add .`），按传入的 `recentCommitSubjects` 规范做原子本地提交（严禁 `--no-verify`、严禁 `git push`）。
    - 若遇外部 `commit-msg` hook / SSO / OIDC / IdP 鉴权失败，立即停止并返回 `STATUS: AUTH_BLOCKED`；
    - 若核查后确认无代码回归（如环境瞬态或已合法豁免），不做空提交并返回 `STATUS: CLEAN`。
