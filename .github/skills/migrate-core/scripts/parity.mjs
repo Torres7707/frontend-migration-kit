@@ -25,8 +25,8 @@
  *   unblock-plan [--json]
  *   sync-legacy [--from <rev>]
  *   preflight [--module <name>] [--stack react|vue|openwc|all] [--json]
- *   e2e-init [--dir ../parity-e2e] [--channel chrome|msedge] [--old-url http://localhost:3000] [--new-url http://localhost:5173] [--force]
- *   e2e-run [--dir ../parity-e2e] [--channel chrome|msedge] [--old-url http://localhost:3000] [--new-url http://localhost:5173] [--mode all|auth|record|verify] [--auth-required] [--no-install] [--no-autostart] [--old-cmd '<cmd>'] [--new-cmd '<cmd>'] [--headed] [--json]
+ *   e2e-init [--dir ../parity-e2e] [--channel chrome|msedge] [--old-url http://localhost:3000] [--new-url http://localhost:5173] [--allow-inside-repo] [--allow-remote-url] [--refresh-auth-profile] [--force]
+ *   e2e-run [--dir ../parity-e2e] [--channel chrome|msedge] [--old-url http://localhost:3000] [--new-url http://localhost:5173] [--mode all|auth|record|verify] [--auth-required] [--no-install] [--no-autostart] [--reuse-running] [--allow-inside-repo] [--allow-remote-url] [--refresh-auth-profile] [--allow-stale-golden] [--allow-real-writes] [--old-cmd '<cmd>'] [--new-cmd '<cmd>'] [--headed] [--json]
  *   report
  */
 
@@ -114,7 +114,13 @@ const BOOLEAN_FLAGS = new Set([
   'no-autostart',
   'headed',
   'dry-run',
-  'apply'
+  'apply',
+  'allow-inside-repo',
+  'allow-remote-url',
+  'refresh-auth-profile',
+  'reuse-running',
+  'allow-stale-golden',
+  'allow-real-writes'
 ]);
 
 const VALUE_FLAGS = new Set([
@@ -3580,17 +3586,55 @@ function cmdSyncLegacy(flags) {
   console.log('   下一步：新开对话发 /parity-auto 即可自动增量同步受影响模块。');
 }
 
-function redactSensitiveSnippet(raw) {
-  return String(raw || '')
-    .replace(/\bBearer\s+[^\s'",;)}]+/gi, 'Bearer [REDACTED]')
+const SENSITIVE_KEY_EXACT_RE =
+  /^(?:authorization|cookie|set-cookie|x-auth-token|x-csrf-token|x-xsrf-token|password|passwd|secret|token|access_token|refresh_token|id_token|apikey|api_key)$/i;
+const SENSITIVE_KEY_BROAD_RE =
+  /(?:authorization|cookie|set-cookie|x-auth-token|x-csrf-token|x-xsrf-token|password|passwd|secret|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|token)/i;
+
+function isSensitiveKey(key) {
+  const k = String(key || '').trim();
+  return SENSITIVE_KEY_EXACT_RE.test(k) || SENSITIVE_KEY_BROAD_RE.test(k);
+}
+
+function redactSensitiveText(raw) {
+  if (raw === null || raw === undefined) return '';
+  return String(raw)
+    .replace(/\bBearer\s+[^\s'",;)}\]]+/gi, 'Bearer [REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b/g, '[REDACTED]')
     .replace(
-      /\b(authorization|password|passwd|secret|api_?key|token|cookie)(['"]?\s*[:=]\s*)(['"])[^'"]*\3/gi,
-      '$1$2$3[REDACTED]$3'
+      /(['"]?)\b(authorization|set-cookie|cookie|x-auth-token|x-csrf-token|x-xsrf-token|password|passwd|secret|access_token|refresh_token|id_token|api_?key|token)\1(\s*[:=]\s*)(['"])(?:\\.|(?!\4)[^\\])*\4/gi,
+      '$1$2$1$3$4[REDACTED]$4'
     )
     .replace(
-      /\b(authorization|password|passwd|secret|api_?key|token|cookie)(['"]?\s*[:=]\s*)(?!['"])[^\s,;)}]+/gi,
+      /(^|[ \t])(authorization|set-cookie|cookie|x-auth-token|x-csrf-token|x-xsrf-token)(\s*:\s*)(?!['"])([^\r\n'"]+)/gim,
+      (_m, lead, key, sep, val) => {
+        const trimmed = val.trim();
+        if (/^Bearer\s+\[REDACTED\]$/i.test(trimmed)) return `${lead}${key}${sep}Bearer [REDACTED]`;
+        return `${lead}${key}${sep}[REDACTED]`;
+      }
+    )
+    .replace(
+      /\b(authorization|set-cookie|cookie|x-auth-token|x-csrf-token|x-xsrf-token|password|passwd|secret|access_token|refresh_token|id_token|api_?key|token)(\s*[:=]\s*)(?!['"]|\[REDACTED\]|Bearer\s+\[REDACTED\])[^\s,;)}\]&"']+/gi,
       '$1$2[REDACTED]'
     );
+}
+
+function redactSensitiveObject(val, seen = new WeakSet()) {
+  if (val === null || val === undefined) return val;
+  if (typeof val === 'string') return redactSensitiveText(val);
+  if (typeof val !== 'object') return val;
+  if (seen.has(val)) return '[Circular]';
+  seen.add(val);
+  if (Array.isArray(val)) return val.map((item) => redactSensitiveObject(item, seen));
+  const out = {};
+  for (const [k, v] of Object.entries(val)) {
+    out[k] = isSensitiveKey(k) ? '[REDACTED]' : redactSensitiveObject(v, seen);
+  }
+  return out;
+}
+
+function redactSensitiveSnippet(raw) {
+  return redactSensitiveText(raw);
 }
 
 function cmdPreflight(flags = {}) {
@@ -4137,12 +4181,70 @@ function cmdPreflight(flags = {}) {
 
 const E2E_AUTH_PROFILE_PATH = path.join(PARITY_DIR, 'e2e-auth-profile.json');
 const E2E_REPORT_PATH = path.join(PARITY_DIR, 'e2e-report.md');
+const E2E_DEFAULT_LOGIN_HOSTS = ['login.microsoftonline.com', 'auth0.com', 'okta.com'];
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 
 function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function makeE2eError(code, status, message, exitCode, historyAction = null) {
+  const err = makeCliError(message, exitCode);
+  err.code = code;
+  err.e2eStatus = status;
+  err.historyAction = historyAction;
+  return err;
+}
+
+function resolveTargetDirInfo(dirArg, baseDir = CWD) {
+  const targetDir = path.resolve(baseDir, dirArg || '../parity-e2e');
+  const checkPair = (a, b) => {
+    const rel = path.relative(a, b);
+    const isSame = rel === '';
+    const isOutside = rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+    return { rel, isSame, isInside: isSame || !isOutside };
+  };
+  let info = checkPair(baseDir, targetDir);
+  if (!info.isInside && fs.existsSync(targetDir)) {
+    try {
+      const realBase = fs.realpathSync(baseDir);
+      const realTarget = fs.realpathSync(targetDir);
+      const realInfo = checkPair(realBase, realTarget);
+      if (realInfo.isInside) info = realInfo;
+    } catch {}
+  }
+  return {
+    targetDir,
+    relTarget: info.rel || targetDir,
+    isSameAsCwd: info.isSame,
+    isInsideRepo: info.isInside
+  };
+}
+
+function findExecutableInPath(candidates) {
+  const pathEnv = process.env.PATH || '';
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  for (const bin of candidates) {
+    for (const dir of dirs) {
+      const full = path.join(dir, bin);
+      try {
+        if (fs.statSync(full).isFile()) {
+          fs.accessSync(full, fs.constants.X_OK);
+          return full;
+        }
+      } catch {}
+    }
+  }
+  return null;
+}
+
 function detectLocalBrowserChannel() {
+  const explicitPath = process.env.PARITY_BROWSER_PATH;
+  if (explicitPath && fs.existsSync(explicitPath)) {
+    if (/msedge|edge/i.test(explicitPath)) return 'msedge';
+    if (/chromium/i.test(explicitPath)) return 'chromium';
+    return 'chrome';
+  }
   if (process.platform === 'darwin') {
     if (fs.existsSync('/Applications/Google Chrome.app')) return 'chrome';
     if (fs.existsSync('/Applications/Microsoft Edge.app')) return 'msedge';
@@ -4155,10 +4257,9 @@ function detectLocalBrowserChannel() {
       if (fs.existsSync(path.join(r, 'Microsoft/Edge/Application/msedge.exe'))) return 'msedge';
     }
   } else {
-    for (const bin of ['google-chrome', 'google-chrome-stable']) {
-      if (spawnSync('which', [bin], { stdio: 'ignore' }).status === 0) return 'chrome';
-    }
-    if (spawnSync('which', ['microsoft-edge'], { stdio: 'ignore' }).status === 0) return 'msedge';
+    if (findExecutableInPath(['google-chrome', 'google-chrome-stable'])) return 'chrome';
+    if (findExecutableInPath(['chromium', 'chromium-browser'])) return 'chromium';
+    if (findExecutableInPath(['microsoft-edge'])) return 'msedge';
   }
   return 'chrome';
 }
@@ -4178,9 +4279,15 @@ function deriveE2eApiRegex(rules, authProfile = null) {
   } catch {
     cleaned = '(\\/api\\/|\\/v\\d+\\/)';
   }
-  const extraPrefixes = ((authProfile && authProfile.devProxyPrefixes) || []).filter((p) => {
+  const extraCandidates = [
+    ...new Set([
+      ...((authProfile && authProfile.devProxyPrefixes) || []),
+      ...((authProfile && authProfile.authEndpoints) || [])
+    ])
+  ];
+  const extraPrefixes = extraCandidates.filter((p) => {
     try {
-      return p && p.startsWith('/') && p.length > 1 && !new RegExp(cleaned, 'i').test(`${p}/test`);
+      return typeof p === 'string' && p.startsWith('/') && p.length > 1 && !new RegExp(cleaned, 'i').test(`${p}/test`);
     } catch {
       return false;
     }
@@ -4250,17 +4357,29 @@ function extractConfigHints(projectDir) {
   };
 }
 
-function detectProjectAuthProfile(config) {
-  const existing = readJson(E2E_AUTH_PROFILE_PATH, {});
-  const mechanisms = new Set();
-  let usesCookies = false;
+function detectProjectAuthProfile(config, { refresh = false } = {}) {
+  const existing = refresh ? {} : readJson(E2E_AUTH_PROFILE_PATH, {});
+  const seedSet = (arr, filterFn = null) => {
+    const s = new Set();
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        if (typeof item === 'string' && item.trim() && (!filterFn || filterFn(item))) {
+          s.add(item);
+        }
+      }
+    }
+    return s;
+  };
+  const mechanisms = seedSet(existing.mechanisms, (m) => m !== 'none');
+  let usesCookies = Boolean(existing.usesCookies);
   let hasFormLoginRoute = false;
-  const localStorageKeys = new Set();
-  const sessionStorageKeys = new Set();
-  const authRoutes = new Set();
-  const authEndpoints = new Set();
-  const loginHosts = new Set();
-  const devProxyPrefixes = new Set();
+  const localStorageKeys = seedSet(existing.localStorageKeys);
+  const sessionStorageKeys = seedSet(existing.sessionStorageKeys);
+  const authRoutes = seedSet(existing.authRoutes);
+  const customAuthRoutes = seedSet(existing.customAuthRoutes);
+  const authEndpoints = seedSet(existing.authEndpoints);
+  const loginHosts = seedSet(existing.loginHosts);
+  const devProxyPrefixes = seedSet(existing.devProxyPrefixes);
 
   const newHints = extractConfigHints(CWD);
   newHints.proxyPrefixes.forEach((p) => devProxyPrefixes.add(p));
@@ -4378,24 +4497,31 @@ function detectProjectAuthProfile(config) {
     mechanisms.add('form-login');
   }
   const mechList = mechanisms.size > 0 ? [...mechanisms].sort() : ['none'];
+  const existingPorts = existing.detectedPorts && typeof existing.detectedPorts === 'object' ? existing.detectedPorts : {};
+  const mergedPorts = {
+    oldPort: existingPorts.oldPort !== undefined && existingPorts.oldPort !== null ? existingPorts.oldPort : legacyHints.port,
+    newPort: existingPorts.newPort !== undefined && existingPorts.newPort !== null ? existingPorts.newPort : newHints.port
+  };
+  const hasManualNeedsAuth = !refresh && typeof existing.manualNeedsAuth === 'boolean';
   const profile = {
     detectedAt: new Date().toISOString(),
     mechanisms: mechList,
-    needsAuth: mechList.some((x) => x !== 'none'),
+    needsAuth: hasManualNeedsAuth ? existing.manualNeedsAuth : mechList.some((x) => x !== 'none'),
     usesCookies,
     localStorageKeys: [...localStorageKeys].sort(),
     sessionStorageKeys: [...sessionStorageKeys].sort(),
     authRoutes: [...authRoutes].sort(),
-    customAuthRoutes: Array.isArray(existing.customAuthRoutes) ? existing.customAuthRoutes : [],
+    customAuthRoutes: [...customAuthRoutes].sort(),
     authEndpoints: [...authEndpoints].sort(),
     loginHosts: [...loginHosts].sort(),
     devProxyPrefixes: [...devProxyPrefixes].sort(),
-    detectedPorts: {
-      oldPort: legacyHints.port,
-      newPort: newHints.port
-    },
+    detectedPorts: mergedPorts,
     readySelector: existing.readySelector !== undefined ? existing.readySelector : null,
-    ...(existing.notes ? { notes: existing.notes } : {})
+    ...(existing.notes !== undefined ? { notes: existing.notes } : {}),
+    ...(existing.allowRealWrites !== undefined ? { allowRealWrites: Boolean(existing.allowRealWrites) } : {}),
+    ...(Array.isArray(existing.storageAllowlist) ? { storageAllowlist: [...new Set(existing.storageAllowlist)] } : {}),
+    ...(Array.isArray(existing.headerAllowlist) ? { headerAllowlist: [...new Set(existing.headerAllowlist)] } : {}),
+    ...(hasManualNeedsAuth ? { manualNeedsAuth: existing.manualNeedsAuth } : {})
   };
 
   ensureDir(PARITY_DIR);
@@ -4417,7 +4543,8 @@ function isUrlReachable(urlStr, timeoutMs = 2000) {
       const client = u.protocol === 'https:' ? https : http;
       const req = client.get(u, { timeout: timeoutMs }, (res) => {
         res.resume();
-        finish((res.statusCode || 500) < 500);
+        const code = res.statusCode || 0;
+        finish((code >= 200 && code < 400) || code === 401 || code === 403);
       });
       req.on('error', () => finish(false));
       req.on('timeout', () => {
@@ -4426,6 +4553,63 @@ function isUrlReachable(urlStr, timeoutMs = 2000) {
       });
     } catch {
       finish(false);
+    }
+  });
+}
+
+function probeRuntimeAuth(urlStr, authProfile = null, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res) => {
+      if (!settled) {
+        settled = true;
+        resolve(res);
+      }
+    };
+    try {
+      const u = new URL(urlStr);
+      const client = u.protocol === 'https:' ? https : http;
+      const loginHosts = [...new Set([...E2E_DEFAULT_LOGIN_HOSTS, ...((authProfile && authProfile.loginHosts) || [])])];
+      const authRoutes = [
+        ...new Set([
+          ...DEFAULT_RULES.authRoutePatterns,
+          ...((authProfile && authProfile.authRoutes) || []),
+          ...((authProfile && authProfile.customAuthRoutes) || [])
+        ])
+      ];
+      const req = client.get(u, { timeout: timeoutMs }, (res) => {
+        const code = res.statusCode || 0;
+        const loc = typeof res.headers.location === 'string' ? res.headers.location : null;
+        res.resume();
+        if (code === 401 || code === 403) {
+          finish({ requiresAuth: true, reason: `HTTP ${code}`, location: loc });
+          return;
+        }
+        if (code >= 300 && code < 400 && loc) {
+          try {
+            const locUrl = new URL(loc, urlStr);
+            const hostLower = locUrl.hostname.toLowerCase();
+            const pathLower = locUrl.pathname.toLowerCase();
+            const hostHit = loginHosts.some((h) => h && hostLower.includes(h.toLowerCase()));
+            const routeHit = authRoutes.some((r) => {
+              const nr = String(r || '').toLowerCase();
+              return nr && (pathLower === nr || pathLower.startsWith(`${nr}/`));
+            });
+            if (hostHit || routeHit) {
+              finish({ requiresAuth: true, reason: `HTTP ${code} -> ${locUrl.pathname}`, location: locUrl.href });
+              return;
+            }
+          } catch {}
+        }
+        finish({ requiresAuth: false, reason: null, location: null });
+      });
+      req.on('error', () => finish({ requiresAuth: false, reason: null, location: null }));
+      req.on('timeout', () => {
+        req.destroy();
+        finish({ requiresAuth: false, reason: null, location: null });
+      });
+    } catch {
+      finish({ requiresAuth: false, reason: null, location: null });
     }
   });
 }
@@ -4453,17 +4637,60 @@ function detectDevStartCommand(projectDir, preferredPort) {
   return null;
 }
 
+function parseCommandArgv(cmdStr) {
+  if (typeof cmdStr !== 'string' || !cmdStr.trim()) {
+    throw makeCliError('启动命令不能为空', 2);
+  }
+  if (SHELL_METACHAR_RE.test(cmdStr)) {
+    throw makeCliError('拒绝执行含 shell 元字符的启动命令（禁止 ; & | ^ ( ) < > % ! ` $( 换行）', 2);
+  }
+  let argv;
+  try {
+    argv = tokenizeCommand(cmdStr.trim());
+  } catch (err) {
+    throw makeCliError(err.message || '启动命令存在未闭合引号', 2);
+  }
+  if (argv.length === 0) {
+    throw makeCliError('启动命令不能为空', 2);
+  }
+  return argv;
+}
+
+function resolveSafeSpawnTarget(bin, args = []) {
+  if (process.platform !== 'win32') {
+    return { bin, args };
+  }
+  if (
+    /^npm(?:\.cmd)?$/i.test(bin) &&
+    process.env.npm_execpath &&
+    /\.(?:m?c?js)$/i.test(process.env.npm_execpath)
+  ) {
+    return { bin: process.execPath, args: [process.env.npm_execpath, ...args] };
+  }
+  if (/\.(?:cmd|bat)$|^(?:npm|npx|yarn|pnpm)$/i.test(bin)) {
+    for (const tok of [bin, ...args]) {
+      if (SHELL_METACHAR_RE.test(String(tok))) {
+        throw makeCliError('拒绝在 Windows ComSpec 中传递含 shell 元字符的参数', 2);
+      }
+    }
+    return { bin: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', bin, ...args] };
+  }
+  return { bin, args };
+}
+
 function spawnDetachedServer(cmdStr, cwd, port) {
+  const [rawBin, ...rawArgs] = parseCommandArgv(cmdStr);
+  const target = resolveSafeSpawnTarget(rawBin, rawArgs);
   const logLines = [];
   const pushLog = (chunk) => {
     const lines = String(chunk).split('\n').filter((l) => l.trim());
     logLines.push(...lines);
     if (logLines.length > 20) logLines.splice(0, logLines.length - 20);
   };
-  const child = spawn(cmdStr, {
+  const child = spawn(target.bin, target.args, {
     cwd,
-    shell: true,
-    detached: process.platform !== 'win32',
+    shell: false,
+    detached: true,
     stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, PORT: String(port), BROWSER: 'none' }
   });
@@ -4473,30 +4700,54 @@ function spawnDetachedServer(cmdStr, cwd, port) {
   const kill = async () => {
     if (killed || !child.pid) return;
     killed = true;
+    if (process.platform === 'win32') {
+      try {
+        execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+      } catch {
+        try { child.kill(); } catch {}
+      }
+      return;
+    }
     try {
-      if (process.platform !== 'win32') process.kill(-child.pid, 'SIGTERM');
-      else child.kill('SIGTERM');
+      process.kill(-child.pid, 'SIGTERM');
     } catch {}
     await new Promise((r) => setTimeout(r, 400));
     try {
-      if (process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL');
-      else child.kill('SIGKILL');
+      process.kill(-child.pid, 'SIGKILL');
     } catch {}
   };
-  return { child, getLogs: () => logLines.slice(-15).join('\n'), kill };
+  return { child, getLogs: () => redactSensitiveText(logLines.slice(-15).join('\n')), kill };
 }
 
-function buildAuthCaptureScript(channel, oldUrl) {
+function buildAuthCaptureScript(channel, oldUrl, newUrl = '') {
   return `import { chromium } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const OLD_URL = process.env.OLD_URL || ${JSON.stringify(oldUrl)};
+const AUTH_SIDE = (process.env.AUTH_SIDE || '').toLowerCase();
+const DEFAULT_OLD_URL = process.env.OLD_URL || ${JSON.stringify(oldUrl)};
+const DEFAULT_NEW_URL = process.env.NEW_URL || ${JSON.stringify(newUrl || oldUrl)};
+const TARGET_URL = process.env.TARGET_URL || (AUTH_SIDE === 'new' ? DEFAULT_NEW_URL : DEFAULT_OLD_URL);
 const CHANNEL = process.env.PW_CHANNEL || ${JSON.stringify(channel)};
+const BROWSER_PATH = process.env.PARITY_BROWSER_PATH || '';
 const DATA_DIR = process.env.PARITY_DATA_DIR || '.parity';
 const PROFILE_PATH = path.join(DATA_DIR, 'auth-profile.json');
-const AUTH_PATH = path.join(DATA_DIR, 'auth.json');
-const SESSION_PATH = path.join(DATA_DIR, 'auth-session.json');
+const AUTH_FILE_NAME = AUTH_SIDE === 'old' ? 'auth-old.json' : AUTH_SIDE === 'new' ? 'auth-new.json' : 'auth.json';
+const SESSION_FILE_NAME =
+  AUTH_SIDE === 'old' ? 'auth-session-old.json' : AUTH_SIDE === 'new' ? 'auth-session-new.json' : 'auth-session.json';
+const SIDE_SUFFIX = AUTH_SIDE === 'old' ? '-old' : AUTH_SIDE === 'new' ? '-new' : '';
+const AUTH_PATH = path.join(DATA_DIR, AUTH_FILE_NAME);
+const SESSION_PATH = path.join(DATA_DIR, SESSION_FILE_NAME);
+const SHARED_AUTH_PATH = path.join(DATA_DIR, 'auth.json');
+const SHARED_SESSION_PATH = path.join(DATA_DIR, 'auth-session.json');
+
+function lockFilePermissions(filePath) {
+  try {
+    fs.chmodSync(filePath, 0o600);
+  } catch {
+    // Windows NTFS does not support POSIX chmod bits
+  }
+}
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 let profile = {};
@@ -4505,14 +4756,22 @@ try {
 } catch {}
 
 console.log('🔐 检测到项目鉴权画像:', JSON.stringify({
+  side: AUTH_SIDE || 'shared',
+  targetUrl: TARGET_URL,
   mechanisms: profile.mechanisms || ['unknown'],
   localStorageKeys: profile.localStorageKeys || [],
   sessionStorageKeys: profile.sessionStorageKeys || []
 }));
 console.log('👉 请在弹出的浏览器窗口中完成登录，进入业务首页后直接关闭窗口，认证态会自动保存并继续流水线。');
 
-const targetOrigin = new URL(OLD_URL).origin;
-const browser = await chromium.launch({ channel: CHANNEL, headless: false });
+const targetOrigin = new URL(TARGET_URL).origin;
+const launchOpts = { headless: false };
+if (BROWSER_PATH && fs.existsSync(BROWSER_PATH)) {
+  launchOpts.executablePath = BROWSER_PATH;
+} else {
+  launchOpts.channel = CHANNEL;
+}
+const browser = await chromium.launch(launchOpts);
 const context = await browser.newContext();
 const page = await context.newPage();
 
@@ -4524,6 +4783,11 @@ async function snapshotAuth() {
     const curUrl = page.url();
     if (!curUrl || !curUrl.startsWith(targetOrigin)) return;
     await context.storageState({ path: AUTH_PATH });
+    lockFilePermissions(AUTH_PATH);
+    if (!SIDE_SUFFIX || !fs.existsSync(SHARED_AUTH_PATH)) {
+      fs.copyFileSync(AUTH_PATH, SHARED_AUTH_PATH);
+      lockFilePermissions(SHARED_AUTH_PATH);
+    }
     const storeDump = await page.evaluate(() => {
       const ls = {};
       for (let i = 0; i < localStorage.length; i++) {
@@ -4537,7 +4801,13 @@ async function snapshotAuth() {
       }
       return { origin: window.location.origin, localStorage: ls, sessionStorage: ss, capturedAt: new Date().toISOString() };
     });
-    fs.writeFileSync(SESSION_PATH, JSON.stringify(storeDump, null, 2) + '\\n', 'utf8');
+    const payload = JSON.stringify(storeDump, null, 2) + '\\n';
+    fs.writeFileSync(SESSION_PATH, payload, 'utf8');
+    lockFilePermissions(SESSION_PATH);
+    if (!SIDE_SUFFIX || !fs.existsSync(SHARED_SESSION_PATH)) {
+      fs.writeFileSync(SHARED_SESSION_PATH, payload, 'utf8');
+      lockFilePermissions(SHARED_SESSION_PATH);
+    }
   } catch {
   } finally {
     saving = false;
@@ -4548,7 +4818,7 @@ page.on('load', () => { void snapshotAuth(); });
 page.on('framenavigated', () => { void snapshotAuth(); });
 const timer = setInterval(() => { void snapshotAuth(); }, 1500);
 
-await page.goto(OLD_URL, { waitUntil: 'domcontentloaded' }).catch(() => {});
+await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded' }).catch(() => {});
 
 await new Promise((resolve) => {
   page.on('close', resolve);
@@ -4560,23 +4830,196 @@ console.log('✅ 认证态采集完成:', fs.existsSync(AUTH_PATH) ? AUTH_PATH :
 `;
 }
 
+function buildRunE2eScript() {
+  return `import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+
+const SHELL_METACHAR_RE = /[;&|^()<>%!\`\\r\\n]|\\$\\(/;
+const action = process.argv[2] || '';
+const extraArgs = process.argv.slice(3);
+const configPath = path.resolve('.parity', 'e2e-config.json');
+
+if (!fs.existsSync(configPath)) {
+  console.error('❌ 缺少 .parity/e2e-config.json，请先在业务仓库运行 parity.mjs e2e-init');
+  process.exit(1);
+}
+
+const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+
+function resolveSpawn(bin, args) {
+  if (process.platform !== 'win32') return { bin, args };
+  if (
+    /^npm(?:\\.cmd)?$/i.test(bin) &&
+    process.env.npm_execpath &&
+    /\\.(?:m?c?js)$/i.test(process.env.npm_execpath)
+  ) {
+    return { bin: process.execPath, args: [process.env.npm_execpath, ...args] };
+  }
+  if (/\\.(?:cmd|bat)$|^(?:npm|npx|yarn|pnpm)$/i.test(bin)) {
+    for (const tok of [bin, ...args]) {
+      if (SHELL_METACHAR_RE.test(String(tok))) {
+        console.error('❌ 拒绝在 Windows ComSpec 中传递含 shell 元字符的参数');
+        process.exit(2);
+      }
+    }
+    return { bin: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', bin, ...args] };
+  }
+  return { bin, args };
+}
+
+function runPlaywright(pwArgs, extraEnv = {}) {
+  const env = { ...process.env, ...extraEnv };
+  const cliCandidates = [
+    path.resolve('node_modules/@playwright/test/cli.js'),
+    path.resolve('node_modules/playwright/cli.js')
+  ];
+  for (const cliJs of cliCandidates) {
+    if (fs.existsSync(cliJs)) {
+      const res = spawnSync(process.execPath, [cliJs, ...pwArgs], { stdio: 'inherit', shell: false, env });
+      process.exit(res.status ?? 1);
+    }
+  }
+  const target = resolveSpawn('npx', ['playwright', ...pwArgs]);
+  const res = spawnSync(target.bin, target.args, { stdio: 'inherit', shell: false, env });
+  process.exit(res.status ?? 1);
+}
+
+const baseEnv = {
+  OLD_URL: process.env.OLD_URL || config.oldUrl,
+  NEW_URL: process.env.NEW_URL || config.newUrl,
+  PW_CHANNEL: process.env.PW_CHANNEL || config.channel,
+  PARITY_API_REGEX: process.env.PARITY_API_REGEX || config.apiRegex
+};
+
+switch (action) {
+  case 'install': {
+    const target = resolveSpawn('npm', [
+      'install',
+      '-D',
+      '@playwright/test',
+      '--ignore-scripts',
+      '--no-audit',
+      '--no-fund'
+    ]);
+    const res = spawnSync(target.bin, target.args, {
+      stdio: 'inherit',
+      shell: false,
+      env: { ...process.env, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' }
+    });
+    process.exit(res.status ?? 1);
+    break;
+  }
+  case 'auth': {
+    const side = (process.env.AUTH_SIDE || 'old').toLowerCase();
+    const targetUrl = process.env.TARGET_URL || (side === 'new' ? baseEnv.NEW_URL : baseEnv.OLD_URL);
+    const res = spawnSync(process.execPath, ['auth-capture.mjs', ...extraArgs], {
+      stdio: 'inherit',
+      shell: false,
+      env: { ...baseEnv, AUTH_SIDE: side, TARGET_URL: targetUrl }
+    });
+    process.exit(res.status ?? 1);
+    break;
+  }
+  case 'codegen': {
+    const storagePath = fs.existsSync('.parity/auth-old.json') ? '.parity/auth-old.json' : '.parity/auth.json';
+    const pwArgs = ['codegen', \`--channel=\${baseEnv.PW_CHANNEL}\`];
+    if (fs.existsSync(storagePath)) pwArgs.push(\`--load-storage=\${storagePath}\`);
+    pwArgs.push(baseEnv.OLD_URL, ...extraArgs);
+    runPlaywright(pwArgs, baseEnv);
+    break;
+  }
+  case 'record': {
+    runPlaywright(['test', ...extraArgs], { ...baseEnv, PARITY_MODE: 'record' });
+    break;
+  }
+  case 'verify': {
+    runPlaywright(['test', ...extraArgs], { ...baseEnv, PARITY_MODE: 'verify' });
+    break;
+  }
+  case 'verify:headed': {
+    runPlaywright(['test', '--headed', ...extraArgs], {
+      ...baseEnv,
+      PARITY_MODE: 'verify',
+      PARITY_HEADED: '1'
+    });
+    break;
+  }
+  default:
+    console.error('用法: node run-e2e.mjs <install|auth|codegen|record|verify|verify:headed>');
+    process.exit(1);
+}
+`;
+}
+
+function validateE2eUrl(urlStr, label, allowRemote = false) {
+  let u;
+  try {
+    u = new URL(urlStr);
+  } catch {
+    throw makeCliError(`无效的 ${label} URL: ${urlStr}`, 2);
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw makeCliError(`${label} 仅支持 http: 或 https: 协议: ${urlStr}`, 2);
+  }
+  const host = u.hostname.toLowerCase();
+  if (!LOOPBACK_HOSTS.has(host) && !allowRemote) {
+    throw makeCliError(
+      `拒绝访问非回环地址 ${label}: ${urlStr}（默认仅允许 localhost / 127.0.0.1 / ::1；如确需远程地址，请显式传 --allow-remote-url）`,
+      2
+    );
+  }
+  return urlStr;
+}
+
 function resolveDefaultUrls(flags, authProfile) {
   const oldPort = authProfile?.detectedPorts?.oldPort || 3000;
   let newPort = authProfile?.detectedPorts?.newPort || 5173;
   if (newPort === oldPort) newPort = oldPort === 5173 ? 5174 : 5173;
-  return {
-    oldUrl: flags['old-url'] || `http://localhost:${oldPort}`,
-    newUrl: flags['new-url'] || `http://localhost:${newPort}`
-  };
+  const allowRemote = Boolean(flags['allow-remote-url']);
+  const oldUrl = validateE2eUrl(flags['old-url'] || `http://localhost:${oldPort}`, '--old-url', allowRemote);
+  const newUrl = validateE2eUrl(flags['new-url'] || `http://localhost:${newPort}`, '--new-url', allowRemote);
+  return { oldUrl, newUrl };
 }
 
 function cmdE2eInit(flags = {}) {
+  const dirInfo = resolveTargetDirInfo(flags.dir || '../parity-e2e', CWD);
+  const { targetDir, relTarget, isSameAsCwd, isInsideRepo } = dirInfo;
+  if (isSameAsCwd) {
+    throw makeCliError('拒绝将 E2E 目录初始化到当前业务仓库根目录（--dir 不能为 .）', 2);
+  }
+  if (isInsideRepo && !flags['allow-inside-repo']) {
+    throw makeCliError(
+      `拒绝将 E2E 目录初始化到业务仓库内部 (${relTarget})；请使用仓库外目录（如 ../parity-e2e）或显式传 --allow-inside-repo`,
+      2
+    );
+  }
+
+  const pkgPath = path.join(targetDir, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    let existingPkg;
+    try {
+      existingPkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    } catch {
+      throw makeCliError(`目标目录已存在无法解析的 package.json，拒绝覆盖: ${pkgPath}`, 2);
+    }
+    const isParityE2ePkg =
+      Boolean(existingPkg && existingPkg.$parityE2e === true) ||
+      Boolean(existingPkg && existingPkg.name === 'parity-e2e-runner');
+    if (!isParityE2ePkg) {
+      throw makeCliError(
+        `目标目录已存在业务 package.json（缺少 "$parityE2e": true 且 name 不是 "parity-e2e-runner"），即使使用 --force 也拒绝覆盖: ${pkgPath}`,
+        2
+      );
+    }
+  }
+
   const config = readJson(CONFIG_PATH, detectEnvironment());
   const rules = readJson(RULES_PATH, DEFAULT_RULES);
-  const authProfile = detectProjectAuthProfile(config);
+  const authProfile = detectProjectAuthProfile(config, {
+    refresh: Boolean(flags['refresh-auth-profile'])
+  });
   const derivedApiRegex = deriveE2eApiRegex(rules, authProfile);
-  const targetDir = path.resolve(CWD, flags.dir || '../parity-e2e');
-  const relTarget = path.relative(CWD, targetDir) || targetDir;
   const channel = flags.channel || detectLocalBrowserChannel();
   const { oldUrl, newUrl } = resolveDefaultUrls(flags, authProfile);
   const force = Boolean(flags.force);
@@ -4587,6 +5030,12 @@ function cmdE2eInit(flags = {}) {
   ensureDir(targetDir);
   ensureDir(path.join(targetDir, '.parity'));
   writeJson(path.join(targetDir, '.parity/auth-profile.json'), authProfile);
+  writeJson(path.join(targetDir, '.parity/e2e-config.json'), {
+    oldUrl,
+    newUrl,
+    channel,
+    apiRegex: derivedApiRegex
+  });
 
   const created = [];
   const skipped = [];
@@ -4601,21 +5050,21 @@ function cmdE2eInit(flags = {}) {
     created.push(fileName);
   };
 
-  const escapedRegex = derivedApiRegex.replace(/'/g, "'\\''");
   const pkgContent =
     JSON.stringify(
       {
+        $parityE2e: true,
         name: 'parity-e2e-runner',
         private: true,
         type: 'module',
-        version: '1.0.0',
+        version: '1.1.0',
         scripts: {
-          'install:pw': 'PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -D @playwright/test',
-          auth: `OLD_URL=${oldUrl} PW_CHANNEL=${channel} node auth-capture.mjs`,
-          codegen: `npx playwright codegen --channel=${channel} --load-storage=.parity/auth.json ${oldUrl}`,
-          record: `PARITY_MODE=record OLD_URL=${oldUrl} PW_CHANNEL=${channel} PARITY_API_REGEX='${escapedRegex}' npx playwright test`,
-          verify: `PARITY_MODE=verify NEW_URL=${newUrl} PW_CHANNEL=${channel} PARITY_API_REGEX='${escapedRegex}' npx playwright test`,
-          'verify:headed': `PARITY_MODE=verify NEW_URL=${newUrl} PW_CHANNEL=${channel} PARITY_API_REGEX='${escapedRegex}' npx playwright test --headed`
+          install: 'node run-e2e.mjs install',
+          auth: 'node run-e2e.mjs auth',
+          codegen: 'node run-e2e.mjs codegen',
+          record: 'node run-e2e.mjs record',
+          verify: 'node run-e2e.mjs verify',
+          'verify:headed': 'node run-e2e.mjs verify:headed'
         }
       },
       null,
@@ -4623,7 +5072,8 @@ function cmdE2eInit(flags = {}) {
     ) + '\n';
   writeIfAllowed('package.json', pkgContent);
 
-  writeIfAllowed('auth-capture.mjs', buildAuthCaptureScript(channel, oldUrl));
+  writeIfAllowed('run-e2e.mjs', buildRunE2eScript());
+  writeIfAllowed('auth-capture.mjs', buildAuthCaptureScript(channel, oldUrl, newUrl));
 
   const pwConfigContent = `import { defineConfig } from '@playwright/test';
 
@@ -4633,7 +5083,7 @@ export default defineConfig({
   timeout: 60_000,
   retries: 0,
   use: {
-    headless: true
+    headless: process.env.PARITY_HEADED !== '1'
   }
 });
 `;
@@ -4642,8 +5092,7 @@ export default defineConfig({
   const specSrc = path.join(SCRIPT_DIR, 'parity-e2e.spec.ts');
   const specDest = path.join(targetDir, 'parity-e2e.spec.ts');
   if (!fs.existsSync(specSrc)) {
-    console.error(`❌ 未找到 E2E 模板文件: ${specSrc}`);
-    process.exit(1);
+    throw makeCliError(`未找到 E2E 模板文件: ${specSrc}`, 1);
   }
   if (fs.existsSync(specDest) && !force) {
     skipped.push('parity-e2e.spec.ts');
@@ -4654,7 +5103,20 @@ export default defineConfig({
 
   writeIfAllowed(
     '.gitignore',
-    `node_modules/\n.parity/auth.json\n.parity/auth-session.json\ntest-results/\nplaywright-report/\n`
+    [
+      'node_modules/',
+      '.parity/har/',
+      '.parity/golden/',
+      '.parity/auth-profile.json',
+      '.parity/auth.json',
+      '.parity/auth-old.json',
+      '.parity/auth-new.json',
+      '.parity/auth-session.json',
+      '.parity/auth-session-old.json',
+      '.parity/auth-session-new.json',
+      'test-results/',
+      'playwright-report/'
+    ].join('\n') + '\n'
   );
 
   const layer1List = layer1Mods.length
@@ -4663,6 +5125,7 @@ export default defineConfig({
   const guideContent = `# 仓库外独立 Playwright 双端黑盒对拍指南（Option B）
 
 本目录独立于业务仓库之外，**不修改业务仓库的 \`package.json\` 或 lockfile**，并通过 \`PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1\` 跳过浏览器下载、直接复用本机 \`${channel}\`。
+所有脚本均通过 \`run-e2e.mjs\` 跨平台调度，兼容 macOS / Linux / Windows PowerShell / CMD（无 POSIX \`KEY=val\` 前缀与单引号依赖）。
 
 ## 自动探测的项目鉴权画像（已写入 \`.parity/e2e-auth-profile.json\`）
 - 鉴权方式：\`${authProfile.mechanisms.join(', ')}\`（需登录：\`${authProfile.needsAuth ? '是' : '否'}\`，Cookie：\`${authProfile.usesCookies ? '是' : '否'}\`）
@@ -4675,13 +5138,20 @@ export default defineConfig({
 \`\`\`bash
 node .github/skills/migrate-core/scripts/parity.mjs e2e-run
 \`\`\`
-仅当项目需要登录且尚无认证态（或检测跳回登录页）时，会自动弹出本机 \`${channel}\` 浏览器，你完成登录后关窗即可自动续跑。
+仅当项目需要登录且尚无认证态（或检测跳回登录页 / API 返回 401/403 / 出现密码框）时，会自动弹出本机 \`${channel}\` 浏览器，你完成登录后关窗即可自动续跑。
 
-## 手动调试命令（可选）
-- 安装：\`cd ${relTarget} && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -D @playwright/test\`
-- 重录认证态（含 \`sessionStorage\`）：\`npm run auth\`
+## 手动调试命令（跨平台，可选）
+- 安装：\`cd ${relTarget} && npm run install\`
+- 重录认证态（含 \`sessionStorage\`，支持 \`AUTH_SIDE=old|new\` 与 \`TARGET_URL\`）：\`npm run auth\`
 - 录老分支：\`npm run record\`（\`${oldUrl}\`）
 - 验新分支：\`npm run verify\`（\`${newUrl}\`）
+- 有头调试：\`npm run verify:headed\`
+
+## 离线 / 内网隔离（Air-Gapped）环境配置
+1. 提前在有网环境下载 \`@playwright/test\` 离线包或准备内部 npm registry，然后在 \`${relTarget}\` 执行：
+   \`PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -D @playwright/test --ignore-scripts --no-audit --no-fund\`
+2. 若本机 Chrome / Edge / Chromium 不在默认安装目录或 Linux \`PATH\` 中，设置环境变量 \`PARITY_BROWSER_PATH\` 指向可执行文件绝对路径。
+3. 执行 \`parity.mjs e2e-run\` 时附带 \`--no-install\`，跳过在线安装检测。
 
 ## 推荐优先覆盖的第 1 层核心页面模块
 ${layer1List}
@@ -4701,110 +5171,285 @@ ${layer1List}
     });
   }
 
-  console.log(`✅ 仓库外 Playwright 独立对拍目录已就绪: ${relTarget}（业务仓库 package.json 零改动）`);
-  console.log(`   鉴权画像: ${authProfile.mechanisms.join(', ')} (needsAuth=${authProfile.needsAuth}) | 浏览器: ${channel} | API正则: ${derivedApiRegex}`);
-  console.log(`   新建/更新: ${created.join(', ') || '无'} | 已存在跳过: ${skipped.join(', ') || '无'}`);
-  console.log(`   一键开跑: node .github/skills/migrate-core/scripts/parity.mjs e2e-run`);
+  const log = (...args) => {
+    if (!flags.json) console.log(...args);
+  };
+  log(`✅ 仓库外 Playwright 独立对拍目录已就绪: ${relTarget}（业务仓库 package.json 零改动）`);
+  log(`   鉴权画像: ${authProfile.mechanisms.join(', ')} (needsAuth=${authProfile.needsAuth}) | 浏览器: ${channel} | API正则: ${derivedApiRegex}`);
+  log(`   新建/更新: ${created.join(', ') || '无'} | 已存在跳过: ${skipped.join(', ') || '无'}`);
+  log(`   一键开跑: node .github/skills/migrate-core/scripts/parity.mjs e2e-run`);
 }
 
 function writeE2eReport({ status, mode, relTarget, channel, oldUrl, newUrl, derivedApiRegex, authProfile, output }) {
   ensureDir(PARITY_DIR);
+  const redactedOutput = redactSensitiveText(output || '(无输出)').slice(-12000);
   const lines = [
     '# 仓库外 Playwright 双端黑盒对拍报告（E2E）',
     '',
     `- 时间：\`${new Date().toISOString()}\``,
     `- 状态：**${status}** | 模式：\`${mode}\` | 目录：\`${relTarget}\``,
-    `- 浏览器：\`${channel}\` | 老分支：\`${oldUrl}\` | 新分支：\`${newUrl}\``,
+    `- 浏览器：\`${channel}\` | 老分支：\`${redactSensitiveText(oldUrl)}\` | 新分支：\`${redactSensitiveText(newUrl)}\``,
     `- API 匹配正则：\`${derivedApiRegex}\``,
     `- 鉴权画像：\`${authProfile.mechanisms.join(', ')}\` (needsAuth: \`${authProfile.needsAuth}\`, localStorageKeys: ${authProfile.localStorageKeys.length}, sessionStorageKeys: ${authProfile.sessionStorageKeys.length})`,
     '',
     '## 执行输出',
     '```text',
-    (output || '(无输出)').slice(-12000),
+    redactedOutput,
     '```'
   ];
-  fs.writeFileSync(E2E_REPORT_PATH, lines.join('\n') + '\n', 'utf8');
+  fs.writeFileSync(E2E_REPORT_PATH, redactSensitiveText(lines.join('\n') + '\n'), 'utf8');
+}
+
+function validateGoldenManifest(targetDir, currentLegacyHead, allowStaleGolden) {
+  const manifestPath = path.join(targetDir, '.parity/golden/manifest.json');
+  if (!fs.existsSync(manifestPath)) {
+    return {
+      ok: false,
+      error: `缺少金标准清单 .parity/golden/manifest.json（${manifestPath}），请先运行 parity.mjs e2e-run --mode record`
+    };
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  } catch (err) {
+    return { ok: false, error: `金标准清单解析失败: ${err.message}` };
+  }
+  if (!manifest || manifest.schemaVersion !== 2) {
+    return {
+      ok: false,
+      error: `金标准清单 schemaVersion 无效（期望 2，实际 ${manifest?.schemaVersion}），请重录 --mode record`
+    };
+  }
+  const caseCount = manifest.cases && typeof manifest.cases === 'object' ? Object.keys(manifest.cases).length : 0;
+  if (caseCount < 1) {
+    return { ok: false, error: '金标准清单至少需要 1 条已录制用例，请先运行 parity.mjs e2e-run --mode record' };
+  }
+  if (currentLegacyHead && manifest.legacyHead && manifest.legacyHead !== currentLegacyHead) {
+    const msg = `金标准已过期（manifest.legacyHead=${manifest.legacyHead.slice(0, 7)} != 当前 legacy HEAD=${currentLegacyHead.slice(0, 7)}）`;
+    if (!allowStaleGolden) {
+      return { ok: false, error: `${msg}；请重录 --mode record 或显式传 --allow-stale-golden` };
+    }
+    console.warn(`⚠️ ${msg}，已通过 --allow-stale-golden 继续校验。`);
+    return { ok: true, warning: msg };
+  }
+  return { ok: true, warning: null };
 }
 
 async function cmdE2eRun(flags = {}) {
   const mode = flags.mode || 'all';
   if (!['all', 'auth', 'record', 'verify'].includes(mode)) {
-    console.error(`❌ 无效的 --mode: ${mode}（仅支持 all|auth|record|verify）`);
-    process.exit(1);
+    throw makeCliError(`无效的 --mode: ${mode}（仅支持 all|auth|record|verify）`, 1);
   }
+  const dirInfo = resolveTargetDirInfo(flags.dir || '../parity-e2e', CWD);
+  const { targetDir, relTarget, isSameAsCwd, isInsideRepo } = dirInfo;
+  if (isSameAsCwd) {
+    throw makeCliError('拒绝将 E2E 目录指向当前业务仓库根目录（--dir 不能为 .）', 2);
+  }
+  if (isInsideRepo && !flags['allow-inside-repo']) {
+    throw makeCliError(
+      `拒绝将 E2E 目录指向业务仓库内部 (${relTarget})；请使用仓库外目录（如 ../parity-e2e）或显式传 --allow-inside-repo`,
+      2
+    );
+  }
+  if (flags['old-cmd']) parseCommandArgv(flags['old-cmd']);
+  if (flags['new-cmd']) parseCommandArgv(flags['new-cmd']);
+
   const config = readJson(CONFIG_PATH, detectEnvironment());
   const rules = readJson(RULES_PATH, DEFAULT_RULES);
-  const authProfile = detectProjectAuthProfile(config);
+  const authProfile = detectProjectAuthProfile(config, {
+    refresh: Boolean(flags['refresh-auth-profile'])
+  });
   const derivedApiRegex = deriveE2eApiRegex(rules, authProfile);
-  const targetDir = path.resolve(CWD, flags.dir || '../parity-e2e');
-  const relTarget = path.relative(CWD, targetDir) || targetDir;
   const channel = flags.channel || detectLocalBrowserChannel();
   const { oldUrl, newUrl } = resolveDefaultUrls(flags, authProfile);
+  const currentLegacyHead = getLegacyHead(config);
+  const allowRealWrites = Boolean(flags['allow-real-writes'] || authProfile.allowRealWrites);
+  const allowStaleGolden = Boolean(flags['allow-stale-golden']);
 
   if (
     !fs.existsSync(path.join(targetDir, 'parity-e2e.spec.ts')) ||
     !fs.existsSync(path.join(targetDir, 'auth-capture.mjs')) ||
-    !fs.existsSync(path.join(targetDir, 'package.json'))
+    !fs.existsSync(path.join(targetDir, 'package.json')) ||
+    !fs.existsSync(path.join(targetDir, 'run-e2e.mjs'))
   ) {
-    cmdE2eInit({ ...flags, dir: flags.dir || '../parity-e2e', channel, 'old-url': oldUrl, 'new-url': newUrl });
+    cmdE2eInit({
+      ...flags,
+      dir: flags.dir || '../parity-e2e',
+      channel,
+      'old-url': oldUrl,
+      'new-url': newUrl,
+      'refresh-auth-profile': false
+    });
   }
   ensureDir(path.join(targetDir, '.parity'));
   writeJson(path.join(targetDir, '.parity/auth-profile.json'), authProfile);
+  writeJson(path.join(targetDir, '.parity/e2e-config.json'), {
+    oldUrl,
+    newUrl,
+    channel,
+    apiRegex: derivedApiRegex
+  });
 
   const pwPkgMarker = path.join(targetDir, 'node_modules/@playwright/test/package.json');
+  const pwCliCandidates = [
+    path.join(targetDir, 'node_modules/@playwright/test/cli.js'),
+    path.join(targetDir, 'node_modules/playwright/cli.js')
+  ];
   const pwBinName = process.platform === 'win32' ? 'playwright.cmd' : 'playwright';
   const pwLocalBin = path.join(targetDir, 'node_modules/.bin', pwBinName);
 
-  if (!fs.existsSync(pwPkgMarker) && !fs.existsSync(pwLocalBin) && !flags['no-install']) {
-    console.log(`📦 正在仓库外独立目录 ${relTarget} 自动安装 @playwright/test（跳过浏览器下载，业务仓库 package.json 零改动）...`);
-    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    const installRes = spawnSync(npmCmd, ['install', '-D', '@playwright/test'], {
+  const log = (...args) => {
+    if (!flags.json) console.log(...args);
+  };
+  if (
+    !fs.existsSync(pwPkgMarker) &&
+    !pwCliCandidates.some((p) => fs.existsSync(p)) &&
+    !fs.existsSync(pwLocalBin) &&
+    !flags['no-install']
+  ) {
+    log(`📦 正在仓库外独立目录 ${relTarget} 自动安装 @playwright/test（跳过浏览器下载，业务仓库 package.json 零改动）...`);
+    const installTarget = resolveSafeSpawnTarget('npm', [
+      'install',
+      '-D',
+      '@playwright/test',
+      '--ignore-scripts',
+      '--no-audit',
+      '--no-fund'
+    ]);
+    const installRes = spawnSync(installTarget.bin, installTarget.args, {
       cwd: targetDir,
+      shell: false,
       stdio: 'inherit',
       env: { ...process.env, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' }
     });
     if (installRes.status !== 0) {
-      console.error(`❌ 在 ${relTarget} 安装 @playwright/test 失败，请检查 npm registry 是否可访问该包。`);
-      process.exit(1);
+      throw makeCliError(`在 ${relTarget} 安装 @playwright/test 失败，请检查 npm registry 是否可访问该包。`, 1);
     }
   }
 
   const runPw = (args, extraEnv = {}, inheritStdio = false) => {
     const env = { ...process.env, ...extraEnv };
+    const stdio = inheritStdio ? 'inherit' : 'pipe';
+    for (const cliJs of pwCliCandidates) {
+      if (fs.existsSync(cliJs)) {
+        return spawnSync(process.execPath, [cliJs, ...args], {
+          cwd: targetDir,
+          env,
+          shell: false,
+          encoding: 'utf8',
+          stdio
+        });
+      }
+    }
     if (fs.existsSync(pwLocalBin)) {
-      return spawnSync(pwLocalBin, args, {
+      const target = resolveSafeSpawnTarget(pwLocalBin, args);
+      return spawnSync(target.bin, target.args, {
         cwd: targetDir,
         env,
+        shell: false,
         encoding: 'utf8',
-        stdio: inheritStdio ? 'inherit' : 'pipe'
+        stdio
       });
     }
-    const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-    return spawnSync(npxCmd, ['playwright', ...args], {
+    const target = resolveSafeSpawnTarget('npx', ['playwright', ...args]);
+    return spawnSync(target.bin, target.args, {
       cwd: targetDir,
       env,
+      shell: false,
       encoding: 'utf8',
-      stdio: inheritStdio ? 'inherit' : 'pipe'
+      stdio
     });
   };
 
   const spawnedServers = [];
+  let combinedOutput = '';
+  let reauthed = false;
+
+  const finalizeAndReport = ({ status, exitCode, historyAction, output, warning = null }) => {
+    writeE2eReport({
+      status,
+      mode,
+      relTarget,
+      channel,
+      oldUrl,
+      newUrl,
+      derivedApiRegex,
+      authProfile,
+      output
+    });
+    if (historyAction) {
+      appendHistory(historyAction, {
+        mode,
+        status,
+        dir: relTarget,
+        channel,
+        authMechanisms: authProfile.mechanisms,
+        reauthed
+      });
+    }
+    const summaryPayload = {
+      status,
+      mode,
+      dir: relTarget,
+      channel,
+      oldUrl,
+      newUrl,
+      apiRegex: derivedApiRegex,
+      authMechanisms: authProfile.mechanisms,
+      reauthed,
+      ...(warning ? { warning } : {}),
+      reportPath: '.parity/e2e-report.md'
+    };
+    if (flags.json) {
+      console.log(JSON.stringify(summaryPayload, null, 2));
+    } else if (exitCode === 0) {
+      console.log(
+        status === 'RECORDED'
+          ? '✅ 老分支 Playwright 金标准录制完成！报告: .parity/e2e-report.md'
+          : '✅ 双端 Playwright 黑盒对拍通过！报告: .parity/e2e-report.md'
+      );
+    } else {
+      console.error(`❌ 双端 Playwright 黑盒对拍失败 (${status})，详见 .parity/e2e-report.md`);
+    }
+    process.exitCode = exitCode;
+  };
+
   const ensureServer = async (label, urlStr, projectDir, customCmd) => {
-    if (await isUrlReachable(urlStr)) {
-      console.log(`✅ ${label} 已就绪: ${urlStr}`);
+    const alreadyReachable = await isUrlReachable(urlStr);
+    if (alreadyReachable) {
+      if (!flags['reuse-running'] && !flags['no-autostart']) {
+        throw makeE2eError(
+          'PORT_ALREADY_IN_USE',
+          'SERVER_FAILED',
+          `PORT_ALREADY_IN_USE: ${label} 端口已被占用 (${urlStr})；为避免误用陈旧服务，请先释放端口，或显式传 --reuse-running / --no-autostart`,
+          4,
+          'E2E_SERVER_FAILED'
+        );
+      }
+      log(`✅ ${label} 已就绪（复用运行中服务）: ${urlStr}`);
       return;
     }
     if (flags['no-autostart']) {
-      console.error(`❌ ${label} 未运行 (${urlStr})，且已指定 --no-autostart`);
-      process.exit(4);
+      throw makeE2eError(
+        'SERVER_NOT_RUNNING',
+        'SERVER_FAILED',
+        `${label} 未就绪 (${urlStr})，且已指定 --no-autostart`,
+        4,
+        'E2E_SERVER_FAILED'
+      );
     }
     const port = new URL(urlStr).port || (urlStr.startsWith('https:') ? '443' : '80');
     const cmdStr = customCmd || detectDevStartCommand(projectDir, port);
     if (!cmdStr) {
-      console.error(`❌ 未在 ${projectDir} 检测到 dev/start 启动脚本，请手动启动 ${label} 至 ${urlStr} 或传 --old-cmd/--new-cmd`);
-      process.exit(4);
+      throw makeE2eError(
+        'START_CMD_MISSING',
+        'SERVER_FAILED',
+        `未在 ${projectDir} 检测到 dev/start 启动脚本，请手动启动 ${label} 至 ${urlStr} 或传 --old-cmd/--new-cmd`,
+        4,
+        'E2E_SERVER_FAILED'
+      );
     }
-    console.log(`🚀 正在自动启动 ${label}: ${cmdStr} (${urlStr})`);
+    log(`🚀 正在自动启动 ${label}: ${cmdStr} (${urlStr})`);
     const srv = spawnDetachedServer(cmdStr, projectDir, port);
     spawnedServers.push(srv);
     const ok = await waitForUrl(urlStr, 45000);
@@ -4812,23 +5457,40 @@ async function cmdE2eRun(flags = {}) {
       await srv.kill();
       const idx = spawnedServers.indexOf(srv);
       if (idx !== -1) spawnedServers.splice(idx, 1);
-      console.error(`❌ ${label} 启动超时 (${urlStr})。\n最近输出:\n${srv.getLogs()}`);
-      console.error(`   提示：若老分支需要特定旧版 Node 环境，请手动启动 ${label} 至 ${urlStr} 后重试 e2e-run。`);
-      process.exit(4);
+      throw makeE2eError(
+        'SERVER_TIMEOUT',
+        'SERVER_FAILED',
+        `${label} 启动超时 (${urlStr})。\n最近输出:\n${srv.getLogs()}\n提示：若老分支需要特定旧版 Node 环境，请手动启动 ${label} 至 ${urlStr} 后加 --reuse-running 重试。`,
+        4,
+        'E2E_SERVER_FAILED'
+      );
     }
-    console.log(`✅ ${label} 启动完成: ${urlStr}`);
+    log(`✅ ${label} 启动完成: ${urlStr}`);
   };
 
-  const runAuthCapture = () => {
-    console.log(`🔐 检测到认证机制 [${authProfile.mechanisms.join(', ')}]，正在打开本机 ${channel} 浏览器采集登录态（关窗自动继续）...`);
-    const capRes = spawnSync('node', ['auth-capture.mjs'], {
+  const runAuthCapture = (side = 'old', targetUrl = oldUrl) => {
+    log(`🔐 检测到认证机制 [${authProfile.mechanisms.join(', ')}]，正在打开本机 ${channel} 浏览器采集 ${side} 端登录态（关窗自动继续）...`);
+    const capRes = spawnSync(process.execPath, ['auth-capture.mjs'], {
       cwd: targetDir,
+      shell: false,
       stdio: 'inherit',
-      env: { ...process.env, OLD_URL: oldUrl, PW_CHANNEL: channel }
+      env: {
+        ...process.env,
+        AUTH_SIDE: side,
+        TARGET_URL: targetUrl,
+        OLD_URL: oldUrl,
+        NEW_URL: newUrl,
+        PW_CHANNEL: channel
+      }
     });
     if (capRes.status !== 0) {
-      console.error(`❌ 认证态采集异常退出（code=${capRes.status}）。`);
-      process.exit(2);
+      throw makeE2eError(
+        'AUTH_CAPTURE_FAILED',
+        'AUTH_FAILED',
+        `认证态采集异常退出（side=${side}, code=${capRes.status}）。`,
+        5,
+        'E2E_AUTH_FAILED'
+      );
     }
   };
 
@@ -4836,6 +5498,10 @@ async function cmdE2eRun(flags = {}) {
     OLD_URL: oldUrl,
     NEW_URL: newUrl,
     PW_CHANNEL: channel,
+    ...(flags.headed ? { PARITY_HEADED: '1' } : {}),
+    ...(allowRealWrites ? { PARITY_ALLOW_REAL_WRITES: '1' } : {}),
+    ...(currentLegacyHead ? { PARITY_LEGACY_HEAD: currentLegacyHead } : {}),
+    ...(process.env.PARITY_BROWSER_PATH ? { PARITY_BROWSER_PATH: process.env.PARITY_BROWSER_PATH } : {}),
     ...(process.env.PARITY_API_MATCH || process.env.PARITY_API_GLOB || process.env.PARITY_API_REGEX
       ? {}
       : { PARITY_API_REGEX: derivedApiRegex })
@@ -4848,6 +5514,12 @@ async function cmdE2eRun(flags = {}) {
     return { status: res.status ?? 1, output: out };
   };
 
+  const hasAuthForSide = (side) => {
+    const sideFile = path.join(targetDir, `.parity/auth-${side}.json`);
+    const sharedFile = path.join(targetDir, '.parity/auth.json');
+    return fs.existsSync(sideFile) || fs.existsSync(sharedFile);
+  };
+
   try {
     const legacyProjectDir = resolveProjectRootFromSourceDir(config.legacyRoot);
     if (['all', 'auth', 'record'].includes(mode)) {
@@ -4857,84 +5529,141 @@ async function cmdE2eRun(flags = {}) {
       await ensureServer('新分支服务', newUrl, CWD, flags['new-cmd']);
     }
 
-    const authFile = path.join(targetDir, '.parity/auth.json');
-    const authNeeded = Boolean(flags['auth-required']) || Boolean(authProfile.needsAuth);
+    let authNeeded = Boolean(flags['auth-required']) || Boolean(authProfile.needsAuth);
     if (mode === 'auth') {
-      runAuthCapture();
+      runAuthCapture('old', oldUrl);
       return;
     }
-    if (authNeeded && !fs.existsSync(authFile)) {
-      runAuthCapture();
-    }
 
-    let reauthed = false;
-    let combinedOutput = '';
-
-    const runPipeline = () => {
-      combinedOutput = '';
-      if (mode === 'all' || mode === 'record') {
-        console.log(`🎬 正在录制老分支基准 (PARITY_MODE=record, API=${derivedApiRegex})...`);
-        const rec = runPwMode('record');
-        combinedOutput += `[RECORD exit=${rec.status}]\n${rec.output}\n\n`;
-        if (rec.status !== 0) return { stage: 'RECORD_FAILED', ok: false, output: rec.output };
+    if (!authNeeded && (mode === 'all' || mode === 'record')) {
+      const probe = await probeRuntimeAuth(oldUrl, authProfile);
+      if (probe.requiresAuth) {
+        log(`🔐 运行时探测到鉴权要求 (${probe.reason})，自动启用登录态采集...`);
+        authNeeded = true;
+        authProfile.needsAuth = true;
+        writeJson(E2E_AUTH_PROFILE_PATH, authProfile);
+        writeJson(path.join(targetDir, '.parity/auth-profile.json'), authProfile);
       }
-      if (mode === 'all' || mode === 'verify') {
-        console.log(`🔍 正在校验新分支 (PARITY_MODE=verify, API=${derivedApiRegex})...`);
-        const ver = runPwMode('verify');
-        combinedOutput += `[VERIFY exit=${ver.status}]\n${ver.output}\n`;
-        if (ver.status !== 0) return { stage: 'FAILED', ok: false, output: ver.output };
+    }
+
+    if (authNeeded && (mode === 'all' || mode === 'record') && !hasAuthForSide('old')) {
+      runAuthCapture('old', oldUrl);
+    } else if (authNeeded && mode === 'verify' && !hasAuthForSide('new')) {
+      runAuthCapture('new', newUrl);
+    }
+
+    if (mode === 'all' || mode === 'record') {
+      log(`🎬 正在录制老分支基准 (PARITY_MODE=record, API=${derivedApiRegex})...`);
+      let rec = runPwMode('record');
+      combinedOutput += `[RECORD exit=${rec.status}]\n${rec.output}\n\n`;
+      if (rec.status !== 0 && /PARITY_AUTH_EXPIRED/.test(rec.output)) {
+        if (allowRealWrites) {
+          finalizeAndReport({
+            status: 'AUTH_FAILED',
+            exitCode: 5,
+            historyAction: 'E2E_AUTH_FAILED',
+            output: `${combinedOutput}\n拒绝在 allowRealWrites 模式下自动重登重录（防止重复写入）。`
+          });
+          return;
+        }
+        reauthed = true;
+        log('🔄 录制阶段检测到登录态失效（PARITY_AUTH_EXPIRED），重新采集 old 端认证态并重试 record 1 次...');
+        runAuthCapture('old', oldUrl);
+        rec = runPwMode('record');
+        combinedOutput += `[RECORD RETRY exit=${rec.status}]\n${rec.output}\n\n`;
+        if (rec.status !== 0 && /PARITY_AUTH_EXPIRED/.test(rec.output)) {
+          finalizeAndReport({
+            status: 'AUTH_FAILED',
+            exitCode: 5,
+            historyAction: 'E2E_AUTH_FAILED',
+            output: combinedOutput
+          });
+          return;
+        }
       }
-      return { stage: 'PASSED', ok: true, output: combinedOutput };
-    };
-
-    let outcome = runPipeline();
-    if (!outcome.ok && /PARITY_AUTH_EXPIRED/.test(outcome.output) && !reauthed) {
-      reauthed = true;
-      console.log('🔄 检测到登录态失效跳转（PARITY_AUTH_EXPIRED），正在自动重新采集认证态并重试 1 次...');
-      runAuthCapture();
-      outcome = runPipeline();
+      if (rec.status !== 0) {
+        finalizeAndReport({
+          status: 'RECORD_FAILED',
+          exitCode: 3,
+          historyAction: 'E2E_RECORD_FAILED',
+          output: combinedOutput
+        });
+        return;
+      }
+      if (mode === 'record') {
+        finalizeAndReport({
+          status: 'RECORDED',
+          exitCode: 0,
+          historyAction: 'E2E_RECORDED',
+          output: combinedOutput
+        });
+        return;
+      }
     }
 
-    writeE2eReport({
-      status: outcome.stage,
-      mode,
-      relTarget,
-      channel,
-      oldUrl,
-      newUrl,
-      derivedApiRegex,
-      authProfile,
-      output: combinedOutput
-    });
-    appendHistory(outcome.ok ? 'E2E_VERIFY_PASSED' : 'E2E_VERIFY_FAILED', {
-      mode,
-      status: outcome.stage,
-      dir: relTarget,
-      channel,
-      authMechanisms: authProfile.mechanisms,
-      reauthed
-    });
+    let manifestWarning = null;
+    if (mode === 'all' || mode === 'verify') {
+      const gate = validateGoldenManifest(targetDir, currentLegacyHead, allowStaleGolden);
+      if (!gate.ok) {
+        combinedOutput += `[GOLDEN_GATE_FAILED] ${gate.error}\n`;
+        finalizeAndReport({
+          status: 'RECORD_FAILED',
+          exitCode: 3,
+          historyAction: 'E2E_RECORD_FAILED',
+          output: combinedOutput
+        });
+        return;
+      }
+      manifestWarning = gate.warning;
 
-    const summaryPayload = {
-      status: outcome.stage,
-      mode,
-      dir: relTarget,
-      channel,
-      oldUrl,
-      newUrl,
-      apiRegex: derivedApiRegex,
-      authMechanisms: authProfile.mechanisms,
-      reauthed,
-      reportPath: '.parity/e2e-report.md'
-    };
-    if (flags.json) {
-      console.log(JSON.stringify(summaryPayload, null, 2));
-    } else if (outcome.ok) {
-      console.log(`✅ 双端 Playwright 黑盒对拍通过！报告: .parity/e2e-report.md`);
-    } else {
-      console.error(`❌ 双端 Playwright 黑盒对拍失败 (${outcome.stage})，详见 .parity/e2e-report.md`);
+      log(`🔍 正在校验新分支 (PARITY_MODE=verify, API=${derivedApiRegex})...`);
+      let ver = runPwMode('verify');
+      combinedOutput += `[VERIFY exit=${ver.status}]\n${ver.output}\n`;
+      if (ver.status !== 0 && /PARITY_AUTH_EXPIRED/.test(ver.output)) {
+        reauthed = true;
+        log('🔄 校验阶段检测到登录态失效（PARITY_AUTH_EXPIRED），重新采集 new 端认证态并仅重试 verify（不会重跑 record）...');
+        runAuthCapture('new', newUrl);
+        ver = runPwMode('verify');
+        combinedOutput += `\n[VERIFY RETRY exit=${ver.status}]\n${ver.output}\n`;
+        if (ver.status !== 0 && /PARITY_AUTH_EXPIRED/.test(ver.output)) {
+          finalizeAndReport({
+            status: 'AUTH_FAILED',
+            exitCode: 5,
+            historyAction: 'E2E_AUTH_FAILED',
+            output: combinedOutput
+          });
+          return;
+        }
+      }
+      if (ver.status !== 0) {
+        finalizeAndReport({
+          status: 'VERIFY_FAILED',
+          exitCode: 2,
+          historyAction: 'E2E_VERIFY_FAILED',
+          output: combinedOutput,
+          warning: manifestWarning
+        });
+        return;
+      }
+      finalizeAndReport({
+        status: 'PASSED',
+        exitCode: 0,
+        historyAction: 'E2E_VERIFY_PASSED',
+        output: combinedOutput,
+        warning: manifestWarning
+      });
     }
-    if (!outcome.ok) process.exitCode = 2;
+  } catch (err) {
+    const status = err?.e2eStatus || (err?.exitCode === 5 ? 'AUTH_FAILED' : err?.exitCode === 4 ? 'SERVER_FAILED' : 'FAILED');
+    const exitCode = err?.exitCode || 1;
+    const historyAction = err?.historyAction || (exitCode === 5 ? 'E2E_AUTH_FAILED' : null);
+    const errText = `${combinedOutput}${combinedOutput ? '\n' : ''}[${err?.code || status}] ${err?.message || err}`;
+    finalizeAndReport({
+      status,
+      exitCode,
+      historyAction,
+      output: errText
+    });
   } finally {
     for (const srv of spawnedServers.reverse()) {
       await srv.kill();
