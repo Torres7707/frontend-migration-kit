@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { REPO_ROOT, resolveTypeScript } from './helpers/test-env.mjs';
 import {
   parseVueSfc,
@@ -435,6 +437,188 @@ test('extractOpenWcEffects embeds normalized detail, bubbles, and composed into 
   assert.equal(effects[1].key, 'customEvent(save|detail:{id,status}|b:1|c:1)');
   assert.equal(effects[2].key, 'customEvent(save|detail:{id}|b:0|c:0)');
   assert.equal(effects[3].key, 'customEvent(save|detail:none|b:0|c:0)');
+});
+
+test('vue-sfc AST avoids false positive on socket.destroyed / ws.destroyed while flagging Options-API hooks', () => {
+  const code = [
+    '<script lang="ts">',
+    'export function checkSocket(socket: any, ws: any) {',
+    '  if (socket.destroyed || ws.destroyed) return;',
+    '}',
+    'export default {',
+    '  beforeDestroy() {},',
+    '  destroyed() {',
+    '    console.log(this.$listeners);',
+    '  }',
+    '};',
+    '</script>'
+  ].join('\n');
+
+  const findings = scanVuePreflight(code, 'src/SocketComp.vue', { name: 'm', layer: 1 }, ts);
+  const dep = findings.filter((f) => f.rule === 'VUE2_DEPRECATED_LIFECYCLE_OR_VMODEL');
+  assert.deepEqual(
+    dep.map((d) => ({ snippet: d.snippet, line: d.line })),
+    [
+      { snippet: 'beforeDestroy', line: 6 },
+      { snippet: 'destroyed', line: 7 },
+      { snippet: '$listeners', line: 8 }
+    ]
+  );
+});
+
+test('vue-sfc TS-less fallbacks extract emit events, scan full watch calls, and avoid socket.destroyed false positives', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmk-nots-'));
+  try {
+    const vueSfcUrl = pathToFileURL(
+      path.join(REPO_ROOT, '.github/skills/migrate-core/scripts/lib/vue-sfc.mjs')
+    ).href;
+    const script = [
+      `import { extractVueEmitEffects, scanVuePreflight } from ${JSON.stringify(vueSfcUrl)};`,
+      'const emitCode = [',
+      '  \'emit("save", { b: 1, a: 2 });\',',
+      '  \'this.$emit("close");\',',
+      '  \'ctx.emit("change", val);\',',
+      '  \'// emit("commented", 1);\',',
+      '  \'socket.emit("ignored", 1);\'',
+      '].join("\\n");',
+      'const emits = extractVueEmitEffects(emitCode, 1, "src/Form.vue");',
+      'const pad = Array.from({ length: 22 }, (_, i) => `  const step${i} = "padding-value-for-length-${i}";`).join("\\n");',
+      'const watchDirty = [',
+      '  "<script setup>",',
+      '  "watch(source, async (id) => {",',
+      '  pad,',
+      '  "  const data = await fetch(\\"/api/\\" + id);",',
+      '  "  console.log(data);",',
+      '  "});",',
+      '  "</script>"',
+      '].join("\\n");',
+      'const watchClean = [',
+      '  "<script setup>",',
+      '  "watch(source, async (id, _old, onCleanup) => {",',
+      '  "  const data = await fetch(\\"/api/\\" + id);",',
+      '  pad,',
+      '  "  onCleanup(() => console.log(data));",',
+      '  "});",',
+      '  "</script>"',
+      '].join("\\n");',
+      'const depCode = [',
+      '  "<script>",',
+      '  "if (socket.destroyed || ws.destroyed) {}",',
+      '  "export default {",',
+      '  "  beforeDestroy() {},",',
+      '  "  destroyed() { console.log(this.$listeners); }",',
+      '  "};",',
+      '  "</script>"',
+      '].join("\\n");',
+      'console.log(JSON.stringify({',
+      '  emits,',
+      '  watchDirtyLen: watchDirty.length,',
+      '  watchDirtyFindings: scanVuePreflight(watchDirty, "src/Dirty.vue", { name: "m", layer: 1 }),',
+      '  watchCleanFindings: scanVuePreflight(watchClean, "src/Clean.vue", { name: "m", layer: 1 }),',
+      '  depFindings: scanVuePreflight(depCode, "src/Dep.vue", { name: "m", layer: 1 })',
+      '}));'
+    ].join('\n');
+
+    const env = { ...process.env };
+    delete env.PARITY_TS_PATH;
+    const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: tmpDir,
+      env,
+      encoding: 'utf8'
+    });
+    assert.equal(res.status, 0, `TS-less subprocess failed:\nstdout=${res.stdout}\nstderr=${res.stderr}`);
+    const out = JSON.parse(res.stdout);
+
+    assert.equal(out.emits.length, 3, `Expected 3 emit effects, got: ${JSON.stringify(out.emits)}`);
+    assert.deepEqual(
+      out.emits.map((e) => ({ category: e.category, key: e.key })),
+      [
+        { category: 'ComponentEvent', key: 'emit(save|payload:{a,b})' },
+        { category: 'ComponentEvent', key: 'emit(close|payload:none)' },
+        { category: 'ComponentEvent', key: 'emit(change|payload:ident)' }
+      ]
+    );
+
+    assert.ok(out.watchDirtyLen > 830, `Expected watchDirty > 830 chars, got ${out.watchDirtyLen}`);
+    const dirtyWatch = out.watchDirtyFindings.filter((f) => f.rule === 'VUE_WATCH_ASYNC_NO_CLEANUP');
+    assert.equal(dirtyWatch.length, 1, `Expected 1 dirty watch finding: ${JSON.stringify(out.watchDirtyFindings)}`);
+    assert.equal(dirtyWatch[0].severity, 'HIGH');
+
+    const cleanWatch = out.watchCleanFindings.filter((f) => f.rule === 'VUE_WATCH_ASYNC_NO_CLEANUP');
+    assert.equal(cleanWatch.length, 0, `Expected 0 clean watch findings: ${JSON.stringify(out.watchCleanFindings)}`);
+
+    const dep = out.depFindings.filter((f) => f.rule === 'VUE2_DEPRECATED_LIFECYCLE_OR_VMODEL');
+    assert.deepEqual(
+      dep.map((d) => ({ snippet: d.snippet, line: d.line })).sort((a, b) => a.line - b.line),
+      [
+        { snippet: 'beforeDestroy', line: 4 },
+        { snippet: 'destroyed', line: 5 },
+        { snippet: '$listeners', line: 5 }
+      ]
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('openwc-ast normalizes shadowRoot/renderRoot listener pairs and keeps else branch unguarded in updated()', () => {
+  const rootNormCode = `
+    export class RootNormPanel extends HTMLElement {
+      connectedCallback() {
+        this.shadowRoot.addEventListener('click', this.onClick);
+      }
+      disconnectedCallback() {
+        this.renderRoot.removeEventListener('click', this.onClick);
+      }
+    }
+  `;
+  const sf1 = ts.createSourceFile('RootNormPanel.ts', rootNormCode, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const f1 = scanOpenWcPreflight(ts, sf1, rootNormCode, 'src/RootNormPanel.ts', { name: 'p', layer: 1 });
+  assert.equal(
+    f1.filter((f) => f.rule === 'OPENWC_LISTENER_NO_DISCONNECTED_CLEANUP').length,
+    0,
+    `shadowRoot/renderRoot pair should match: ${JSON.stringify(f1)}`
+  );
+
+  const elseBranchCode = `
+    import { LitElement } from 'lit';
+    export class ElseCard extends LitElement {
+      @property count = 0;
+      updated(changed) {
+        if (changed.has('a')) {
+          this.count = 1;
+        } else {
+          this.count = 2;
+        }
+      }
+    }
+  `;
+  const sf2 = ts.createSourceFile('ElseCard.ts', elseBranchCode, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const f2 = scanOpenWcPreflight(ts, sf2, elseBranchCode, 'src/ElseCard.ts', { name: 'c', layer: 1 });
+  const elseHits = f2.filter((f) => f.rule === 'OPENWC_UPDATED_UNCONDITIONAL_STATE_WRITE');
+  assert.equal(elseHits.length, 1, `else branch should be unguarded: ${JSON.stringify(elseHits)}`);
+  assert.match(elseHits[0].snippet, /this\.count\s*=\s*2/);
+
+  const elseIfCode = `
+    import { LitElement } from 'lit';
+    export class ElseIfCard extends LitElement {
+      @property count = 0;
+      updated(changed) {
+        if (changed.has('a')) {
+          this.count = 1;
+        } else if (changed.has('b')) {
+          this.count = 2;
+        }
+      }
+    }
+  `;
+  const sf3 = ts.createSourceFile('ElseIfCard.ts', elseIfCode, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const f3 = scanOpenWcPreflight(ts, sf3, elseIfCode, 'src/ElseIfCard.ts', { name: 'c', layer: 1 });
+  assert.equal(
+    f3.filter((f) => f.rule === 'OPENWC_UPDATED_UNCONDITIONAL_STATE_WRITE').length,
+    0,
+    `else if branch should remain guarded: ${JSON.stringify(f3)}`
+  );
 });
 
 // ============================================================================

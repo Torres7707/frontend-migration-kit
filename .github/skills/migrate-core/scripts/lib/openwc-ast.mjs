@@ -550,7 +550,8 @@ function collectResourceOps(ts, sf, bodyNode) {
       const callee = unwrapExpr(ts, n.expression);
       if (ts.isPropertyAccessExpression(callee)) {
         const method = callee.name.text;
-        const recvText = callee.expression.getText(sf).replace(/\s+/g, '');
+        const rawRecvText = callee.expression.getText(sf).replace(/\s+/g, '');
+        const recvText = rawRecvText === 'this.shadowRoot' ? 'this.renderRoot' : rawRecvText;
         if (method === 'addEventListener' && n.arguments.length >= 1) {
           const evtArg = unwrapExpr(ts, n.arguments[0]);
           const evtKey =
@@ -559,7 +560,7 @@ function collectResourceOps(ts, sf, bodyNode) {
               : evtArg.getText(sf).replace(/\s+/g, '');
           const key = `${recvText}::${evtKey}`;
           if (!listeners.has(key)) listeners.set(key, []);
-          listeners.get(key).push({ node: n, hasSignal: hasSignalOption(ts, sf, n), evtKey, recvText });
+          listeners.get(key).push({ node: n, hasSignal: hasSignalOption(ts, sf, n), evtKey, recvText: rawRecvText });
         } else if (method === 'removeEventListener' && n.arguments.length >= 1) {
           const evtArg = unwrapExpr(ts, n.arguments[0]);
           const evtKey =
@@ -633,7 +634,13 @@ export function scanOpenWcPreflight(ts, sf, code, relFile, modInfo = { name: '(u
     // Rule 1: OPENWC_UPDATED_UNCONDITIONAL_STATE_WRITE (HIGH)
     if (updatedMethod && updatedMethod.body && reactiveProps.size > 0) {
       const walkUpdated = (n, inGuard) => {
-        if (ts.isIfStatement(n) || ts.isConditionalExpression(n) || ts.isSwitchStatement(n)) {
+        if (ts.isIfStatement(n)) {
+          walkUpdated(n.expression, inGuard);
+          walkUpdated(n.thenStatement, true);
+          if (n.elseStatement) walkUpdated(n.elseStatement, inGuard);
+          return;
+        }
+        if (ts.isConditionalExpression(n) || ts.isSwitchStatement(n)) {
           ts.forEachChild(n, (c) => walkUpdated(c, true));
           return;
         }

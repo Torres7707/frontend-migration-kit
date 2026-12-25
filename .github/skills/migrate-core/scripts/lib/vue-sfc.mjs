@@ -399,6 +399,190 @@ function isEmitCallee(ts, expr) {
   return false;
 }
 
+function skipTemplateLiteral(code, startIdx) {
+  // startIdx points at opening backtick
+  let i = startIdx + 1;
+  while (i < code.length) {
+    const ch = code[i];
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '`') return i + 1;
+    if (ch === '$' && code[i + 1] === '{') {
+      i = skipBalancedBlock(code, i + 2, '}');
+      if (i === -1) return code.length;
+      continue;
+    }
+    i++;
+  }
+  return code.length;
+}
+
+function skipBalancedBlock(code, startIdx, closeChar) {
+  let i = startIdx;
+  while (i < code.length) {
+    const ch = code[i];
+    const next = code[i + 1];
+    if (ch === '/' && next === '/') {
+      const nl = code.indexOf('\n', i + 2);
+      i = nl === -1 ? code.length : nl + 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      const end = code.indexOf('*/', i + 2);
+      i = end === -1 ? code.length : end + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i++;
+      while (i < code.length) {
+        if (code[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (code[i] === quote) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '`') {
+      i = skipTemplateLiteral(code, i);
+      continue;
+    }
+    if (ch === closeChar) return i + 1;
+    if (ch === '{') {
+      i = skipBalancedBlock(code, i + 1, '}');
+      if (i === -1) return -1;
+      continue;
+    }
+    if (ch === '(') {
+      i = skipBalancedBlock(code, i + 1, ')');
+      if (i === -1) return -1;
+      continue;
+    }
+    if (ch === '[') {
+      i = skipBalancedBlock(code, i + 1, ']');
+      if (i === -1) return -1;
+      continue;
+    }
+    i++;
+  }
+  return -1;
+}
+
+function findMatchingParen(code, openParenIdx) {
+  if (code[openParenIdx] !== '(') return -1;
+  const after = skipBalancedBlock(code, openParenIdx + 1, ')');
+  return after === -1 ? -1 : after - 1;
+}
+
+function splitTopLevelComma(str) {
+  const parts = [];
+  let start = 0;
+  let i = 0;
+  while (i < str.length) {
+    const ch = str[i];
+    const next = str[i + 1];
+    if (ch === '/' && next === '/') {
+      const nl = str.indexOf('\n', i + 2);
+      i = nl === -1 ? str.length : nl + 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      const end = str.indexOf('*/', i + 2);
+      i = end === -1 ? str.length : end + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i++;
+      while (i < str.length) {
+        if (str[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (str[i] === quote) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '`') {
+      i = skipTemplateLiteral(str, i);
+      continue;
+    }
+    if (ch === '(') {
+      const after = skipBalancedBlock(str, i + 1, ')');
+      i = after === -1 ? str.length : after;
+      continue;
+    }
+    if (ch === '{') {
+      const after = skipBalancedBlock(str, i + 1, '}');
+      i = after === -1 ? str.length : after;
+      continue;
+    }
+    if (ch === '[') {
+      const after = skipBalancedBlock(str, i + 1, ']');
+      i = after === -1 ? str.length : after;
+      continue;
+    }
+    if (ch === ',') {
+      parts.push(str.slice(start, i));
+      start = i + 1;
+    }
+    i++;
+  }
+  const tail = str.slice(start);
+  if (tail.trim()) parts.push(tail);
+  return parts;
+}
+
+function normalizeFallbackPayloadArg(rawArg) {
+  let rest = rawArg.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '').trim();
+  while (rest.startsWith('(') && findMatchingParen(rest, 0) === rest.length - 1) {
+    rest = rest.slice(1, -1).trim();
+  }
+  if (!rest) return 'expr';
+  if (rest.startsWith('{') && rest.endsWith('}')) {
+    const body = rest.slice(1, -1);
+    const keys = new Set();
+    for (const entry of splitTopLevelComma(body)) {
+      const item = entry.trim();
+      if (!item) continue;
+      if (item.startsWith('...')) {
+        keys.add('...');
+        continue;
+      }
+      const keyMatch = item.match(/^(?:['"`]([^'"`]+)['"`]|([A-Za-z_$][A-Za-z0-9_$]*)|\[([^\]]+)\])\s*(?::|\(|$)/);
+      if (keyMatch) {
+        if (keyMatch[1] !== undefined) keys.add(keyMatch[1]);
+        else if (keyMatch[2] !== undefined) keys.add(keyMatch[2]);
+        else if (keyMatch[3] !== undefined) keys.add(`[${keyMatch[3].replace(/\s+/g, '')}]`);
+      } else {
+        keys.add('(computed)');
+      }
+    }
+    return `{${[...keys].sort().join(',')}}`;
+  }
+  if (rest.startsWith('[') && rest.endsWith(']')) return 'array';
+  if (/^(['"`])[\s\S]*\1$/.test(rest)) return 'string';
+  if (/^\d+(?:\.\d+)?$/.test(rest)) return 'number';
+  if (/^(?:true|false)$/.test(rest)) return 'boolean';
+  if (rest === 'null') return 'null';
+  if (rest === 'undefined') return 'undefined';
+  if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(rest)) return 'ident';
+  if (/^(?:new\s+)?[A-Za-z_$][A-Za-z0-9_$.]*\s*\([\s\S]*\)$/.test(rest)) return 'call';
+  if (/^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*|\[[^\]]+\])+$/.test(rest)) return 'prop';
+  return 'expr';
+}
+
 export function extractVueEmitEffects(code, startLine = 1, relFile = '', ts = null) {
   const effects = [];
   const resolvedTs = ts || loadTypeScript([], { optional: true });
@@ -443,38 +627,23 @@ export function extractVueEmitEffects(code, startLine = 1, relFile = '', ts = nu
   }
 
   const stripped = stripJsCommentsAndStrings(code);
-  const re = /(?:(?:this|ctx|context|setupContext)\.)?\$?emit\s*\(\s*/g;
+  const re = /(?:(?<![A-Za-z0-9_$.])(?:(?:this|ctx|context|setupContext)\.)?emit|\$emit)\s*\(/g;
   let m;
   while ((m = re.exec(stripped)) !== null) {
-    const openEnd = m.index + m[0].length;
-    const rawArgMatch = code.slice(openEnd).match(/^\s*(['"`])([^'"`]+)\1(?:\s*,\s*([^)\n]+))?/);
-    if (!rawArgMatch) continue;
-    const evtName = rawArgMatch[2];
-    const rest = (rawArgMatch[3] || '').trim();
-    let payloadShape = 'none';
-    if (rest) {
-      if (rest.startsWith('{')) {
-        const body = rest.slice(1).split('}')[0] || '';
-        const keys = [...body.matchAll(/([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::|,|$)/g)].map((k) => k[1]);
-        payloadShape = `{${[...new Set(keys)].sort().join(',')}}`;
-      } else if (rest.startsWith('[')) {
-        payloadShape = 'array';
-      } else if (/^['"`]/.test(rest)) {
-        payloadShape = 'string';
-      } else if (/^\d/.test(rest)) {
-        payloadShape = 'number';
-      } else if (/^(true|false)\b/.test(rest)) {
-        payloadShape = 'boolean';
-      } else if (/^null\b/.test(rest)) {
-        payloadShape = 'null';
-      } else if (/^undefined\b/.test(rest)) {
-        payloadShape = 'undefined';
-      } else if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(rest)) {
-        payloadShape = 'ident';
-      } else {
-        payloadShape = 'expr';
-      }
-    }
+    const openParenIdx = m.index + m[0].length - 1;
+    const closeParenIdx = findMatchingParen(code, openParenIdx);
+    if (closeParenIdx === -1) continue;
+    const argsText = code.slice(openParenIdx + 1, closeParenIdx);
+    const args = splitTopLevelComma(argsText);
+    if (args.length === 0) continue;
+    const rawEvt = args[0].replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '').trim();
+    const quotedEvt = rawEvt.match(/^(['"`])([\s\S]*)\1$/);
+    const evtName = quotedEvt ? quotedEvt[2] : rawEvt.replace(/\s+/g, '').slice(0, 80);
+    const payloadArgs = args.slice(1);
+    const payloadShape =
+      payloadArgs.length === 0
+        ? 'none'
+        : payloadArgs.map((arg) => normalizeFallbackPayloadArg(arg)).join(',');
     const line = startLine + countLinesBefore(code, m.index) - 1;
     const key = `emit(${evtName}|payload:${payloadShape})`;
     effects.push({
@@ -885,7 +1054,8 @@ export function scanVuePreflight(code, relFile, modInfo = { name: '(unmapped)', 
           (resolvedTs.isMethodDeclaration(node) ||
             resolvedTs.isPropertyAssignment(node) ||
             resolvedTs.isShorthandPropertyAssignment(node) ||
-            resolvedTs.isPropertyAccessExpression(node)) &&
+            (resolvedTs.isPropertyAccessExpression(node) &&
+              unwrapExpr(resolvedTs, node.expression).kind === resolvedTs.SyntaxKind.ThisKeyword)) &&
           node.name
         ) {
           const mName = resolvedTs.isIdentifier(node.name) ? node.name.text : '';
@@ -934,12 +1104,14 @@ export function scanVuePreflight(code, relFile, modInfo = { name: '(unmapped)', 
         }
       }
 
-      const watchRe = /\b(watchEffect|watch)\s*\(/g;
+      const watchRe = /\b(watchPostEffect|watchSyncEffect|watchEffect|watch)\s*\(/g;
       while ((m = watchRe.exec(stripped)) !== null) {
         const start = m.index;
-        const snippetWindow = stripped.slice(start, start + 650);
-        const hasAsync = /\bawait\b|\.then\s*\(|\bfetch\s*\(|\baxios\./.test(snippetWindow);
-        const hasCleanup = /\b(onCleanup|onWatcherCleanup|AbortController|cancelled|canceled|ignore)\b/i.test(snippetWindow);
+        const openParenIdx = m.index + m[0].length - 1;
+        const closeParenIdx = findMatchingParen(src, openParenIdx);
+        const callWindow = closeParenIdx !== -1 ? stripped.slice(start, closeParenIdx + 1) : stripped.slice(start);
+        const hasAsync = /\bawait\b|\.then\s*\(|\bfetch\s*\(|\baxios\s*(?:\.|\()/.test(callWindow);
+        const hasCleanup = /\b(onCleanup|onWatcherCleanup|onInvalidate|AbortController|cancelled|canceled|isCancelled|isCanceled|aborted|isAborted|ignore|stale)\b|\.abort\s*\(/i.test(callWindow);
         if (hasAsync && !hasCleanup) {
           const line = baseLine + countLinesBefore(stripped, start) - 1;
           push(
@@ -972,15 +1144,40 @@ export function scanVuePreflight(code, relFile, modInfo = { name: '(unmapped)', 
         }
       }
 
-      const depScriptRe = /\b(beforeDestroy|destroyed|\$listeners|\$children)\b/g;
-      while ((m = depScriptRe.exec(stripped)) !== null) {
+      const depHookRe = /(?:^|[{,;\s])(beforeDestroy|destroyed)\s*(?:\(|:)/g;
+      while ((m = depHookRe.exec(stripped)) !== null) {
+        const kwOffset = m.index + m[0].indexOf(m[1]);
+        const line = baseLine + countLinesBefore(stripped, kwOffset) - 1;
+        push(
+          'VUE2_DEPRECATED_LIFECYCLE_OR_VMODEL',
+          'MEDIUM',
+          line,
+          m[1],
+          `检出 Vue 2 已废弃生命周期 [${m[1]}]，在 Vue 3 中需迁移为 beforeUnmount/unmounted`
+        );
+      }
+
+      const depThisHookRe = /\bthis\.(beforeDestroy|destroyed)\b/g;
+      while ((m = depThisHookRe.exec(stripped)) !== null) {
+        const line = baseLine + countLinesBefore(stripped, m.index + 5) - 1;
+        push(
+          'VUE2_DEPRECATED_LIFECYCLE_OR_VMODEL',
+          'MEDIUM',
+          line,
+          m[1],
+          `检出 Vue 2 已废弃生命周期 [${m[1]}]，在 Vue 3 中需迁移为 beforeUnmount/unmounted`
+        );
+      }
+
+      const depDollarRe = /(?<![A-Za-z0-9_$])(\$listeners|\$children)\b/g;
+      while ((m = depDollarRe.exec(stripped)) !== null) {
         const line = baseLine + countLinesBefore(stripped, m.index) - 1;
         push(
           'VUE2_DEPRECATED_LIFECYCLE_OR_VMODEL',
           'MEDIUM',
           line,
-          m[0],
-          `检出 Vue 2 已废弃 API [${m[1]}]，在 Vue 3 中需迁移为 beforeUnmount/unmounted/v-bind="$attrs"/模板 ref`
+          m[1],
+          `检出 Vue 2 已废弃 API [${m[1]}]，在 Vue 3 中需迁移为 v-bind="$attrs" / 模板 ref`
         );
       }
     }
