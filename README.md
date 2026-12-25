@@ -173,7 +173,8 @@ dist/
 EOF
 
 # 3) 提交套件（本套件严禁 git add . / git add -A，请显式列文件）
-git add .gitignore .github .vscode
+#    .parity/allowed-diffs.example.md 是白名单差异模板，建议一并入库
+git add .gitignore .github .vscode .parity/allowed-diffs.example.md
 git commit -m 'chore: install frontend-migration-kit skills'
 ```
 
@@ -184,7 +185,9 @@ git commit -m 'chore: install frontend-migration-kit skills'
 **看到别的说明**：
 
 - 还有 `?? .github/...`、`?? .vscode/settings.json` → 套件没提交。探测完成之后 `wave-next` 会报 `DIRTY_WORKSPACE_ALERT`（探测之前它先返回 `RUN_PROBE_EXEMPLAR`，见步骤 5）。
+- 还有 `?? .parity/allowed-diffs.example.md` → 第 3 步的 `git add` 漏了它，补上后重跑。
 - 还有 `?? node_modules/...`、`?? dist/...` → `.gitignore` 没写或没生效。
+- 探测跑完之后还会多出 `?? .migrate/exemplar-playbook.md`、`?? .migrate/legacy-summary.md`、`?? .migrate/migration-blueprint.md`（三份探测与蓝图报告）→ 这三份建议一并提交，便于团队交接；不提交也不影响工具运行。
 
 **别忘了把单测范围限定到业务源码**（已验证的坑）：套件自带的 `.github/skills/migrate-core/scripts/parity-e2e.spec.ts` 会被测试框架扫到，它依赖业务项目没装的 `@playwright/test`，整个测试套件直接变红：
 
@@ -229,7 +232,7 @@ node .github/skills/migrate-core/scripts/migrate.mjs plan --mode strict-parity -
 **看到别的说明**：
 
 - `❌ 未找到标杆新项目目录: ../exemplar-app` / `❌ 未找到老项目目录: ../nope` → `--dir` 指向的目录不存在，检查路径（已验证）。没有独立标杆时把第一条命令换成 `probe-exemplar --dir .`，用目标新项目自己当标杆。
-- `技术栈: vanilla | 文件: 0 | 模块: 0` → 目录存在但里面没有源码，`--dir` 指错层级了。老项目可以指到 `../legacy-ref`（仓库根），也可以指到 `../legacy-ref/src`，两者都能探测成功。
+- `技术栈: vanilla | 文件: 0 | 模块: 0` → 目录存在但里面没有源码，`--dir` 指错层级了。老项目**推荐指到仓库根** `../legacy-ref`（能读到 `package.json`，技术栈识别正确）；指到 `../legacy-ref/src` 也能探测成功，但读不到 `package.json`，技术栈会退化成 `vanilla`（已验证）。
 - `.migrate/exemplar-playbook.md` 里写「未自动匹配到样板文件」→ 标杆是空骨架，见步骤 1 的说明。
 - 上面「应该看到」的输出节选来自本次走查的 `--dir .`（目标新项目自身当标杆）；**用 `../exemplar-app` 这个推荐姿势未在本次验证**。
 
@@ -344,7 +347,10 @@ node .github/skills/migrate-core/scripts/parity.mjs audit utils-request
 #    JSON 是一个数组，每条对应一个疑点 ID：
 #    [{ "id": "DEC-OLD-1", "verdict": "MISSING", "evidence": "老 request.js:10 判断 token，新实现没有", "plan": "补回 token 判断" }]
 #    verdict 只能是 MISSING / EXTRA / EQUIVALENT / ALLOWED_DIFF；
-#    判 ALLOWED_DIFF 必须再加 "diffId"，且该 diffId 已在 .parity/allowed-diffs.md 登记。
+#    判 ALLOWED_DIFF 必须再加 "diffId"，且该 diffId 已在 .parity/allowed-diffs.md 登记；
+#    diffId 必须是 DIFF-<数字> 形式（与 .parity/allowed-diffs.example.md 一致），
+#    写成 AD-001 这类会被 diagnose 直接拒绝（已验证）。
+#    evidence 必填；plan 可省略（MISSING / EXTRA 建议写，方便生成修复方案）。
 #    完整格式见 .github/skills/migration-parity/references/worker-audit.md 步骤 2。
 node .github/skills/migrate-core/scripts/parity.mjs diagnose utils-request --input .parity/tmp-diagnosis-batch.json
 # 3) 100% 疑点 ID 覆盖硬门禁：漏了任何一条 ID 都会失败，补齐后重跑
@@ -511,13 +517,32 @@ cp -R ../frontend-migration-kit/.github/. .github/
 cp ../frontend-migration-kit/.vscode/settings.migration.example.json .vscode/settings.migration.example.json
 cp .vscode/settings.migration.example.json .vscode/settings.json
 cp ../frontend-migration-kit/.parity/allowed-diffs.example.md .parity/allowed-diffs.example.md
+# .gitignore 用步骤 2 的精细版本（只忽略过程产物，保留 allowed-diffs.md / SUMMARY.md / config.json）
 cat >> .gitignore <<'EOF'
 node_modules/
 dist/
-.migrate/
-.parity/
+.migrate/tmp-*
+.migrate/dependency-dag.json
+.migrate/*-profile.json
+.migrate/migration-blueprint.json
+.migrate/state.json
+.migrate/history.jsonl
+.parity/*-audit.md
+.parity/*-diagnosis.md
+.parity/*-recheck.md
+.parity/e2e-report.md
+.parity/preflight-report.md
+.parity/e2e-auth-profile.json
+.parity/tmp-*
+.parity/snapshots/
+.parity/diagnosis/
+.parity/quarantine/
+.parity/har/
+.parity/golden/
+.parity/auth.json
+.parity/auth-session.json
 EOF
-git add .gitignore .github .vscode
+git add .gitignore .github .vscode .parity/allowed-diffs.example.md
 git commit -m 'chore: install frontend-migration-kit skills'
 ```
 
@@ -668,6 +693,7 @@ $ node .github/skills/migrate-core/scripts/parity.mjs report
 | `start-migrate` 报 `DEPENDENCY_BLOCKED` | 上游模块还没 `VERIFIED` | 按 `wave-next` 给的波次顺序来，先把上游封板 |
 | `codemod` 报 `is not eligible for codemod` | 只有 Wave 0 且 `codemodEligible` 的纯逻辑模块能机械搬运 | 正常现象，这个模块直接由 AI 写 |
 | `parity next` 一直返回 `MAP_AND_ADAPT` | 迁移中途属正常；收官后则是 `.parity/project-rules.json` 的 `adapted` 仍为 `false` | 中途用 `migrate.mjs wave-next` + `parity.mjs audit <模块名>` 推进；收官时补完项目规则并把 `adapted` 置为 `true` |
+| `git status` 一直有 `?? .parity/` 或 `?? .migrate/` | 精细 `.gitignore` 只忽略过程产物，目录里还有需要入库的文件（模板、报告、映射、状态） | 确认要入库的显式 `git add`；不想入库就换成整目录忽略，代价是 `.parity/allowed-diffs.md` 不进版本管理。工具侧不受影响（`dirty-check` 会跳过这两个目录） |
 | `verify-map` 报老分支覆盖率未达 100% | 还有老文件没归入任何模块或 `deprecatedOldFiles` | 迁移中途属正常；收官前补齐 `.parity/modules.json`，并用 `--strict-new` 严检未归属新文件 |
 | `mark-verified` 报缺少单测回执 | 还没跑 `run-tests`，或实际通过测试数为 0 | 先 `run-tests <模块名> --cmd '<定向单测命令>'`，确保通过数 > 0 |
 | `recheck` 提示 `⚠️ 修复 diff 已截断` | 改动太大，复审单只给了前段 diff | 裁判必须按列出的文件逐个 `git diff` / `git show` 补读完整改动再裁决 |
