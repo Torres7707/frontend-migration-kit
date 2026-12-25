@@ -6,7 +6,7 @@
 原生覆盖 **React / Vue / Open Web Components（含基于 `open-wc` / Lit 定制的团队内部框架）**，重点打磨 **`Vue → Open-WC`** 与 **`React → Open-WC`** 两条迁移动线；整合升级自 `copilot-migration-parity`（`v2.5.1`），以 MIT 开源（见文末 License）。
 
 - **5 分钟判断**：适合已有新栈标杆、要把老项目业务逻辑 1:1 迁过去的团队。复制到业务项目的只有 `.github/`（可选另加 `.vscode/settings.migration.example.json`、`.parity/allowed-diffs.example.md`），**100% 零第三方运行时依赖**；套件根 `package.json`（含 `typescript`）仅供自测本套件。
-- **实跑边界**：命令与输出均在 **bash** 下实跑验证，已完成两条端到端实跑链路（标「实跑走查已验证」）：
+- **实跑边界**：标「实跑走查已验证」的命令与脚本输出均在 **bash** 下实跑验证，已完成两条端到端实跑链路：
   - 官方配套演练仓库 [`Torres7707/fmk-demo`](https://github.com/Torres7707/fmk-demo)（`legacy`：React 16 → `main`：Open-WC / Lit 3，含独立标杆分支 `exemplar`）：**9/9 模块全部由独立裁判子代理封板**、`verify-map` 15/15（100%）文件映射、Open-WC `preflight` 0 HIGH / 0 MEDIUM、Vitest 20/20。
   - 历史同栈走查示例 `shop-app`（`legacy`：React 16 + Redux + Webpack 4 → `main`：React 18 + TS + Vite）：**6/6 模块全部迁完并封板**。
   - Windows / Linux、Vue → Open-WC 实栈迁移、编辑器点击路径、`e2e-run` 录放与登录全链路、`/parity-unblock` 真实清障、`preflight` HIGH/MEDIUM 修复等仍**未在本次验证**。
@@ -45,7 +45,7 @@
 
 | 指标 | 实跑结果 |
 | --- | --- |
-| 模块封板 | Wave 0→4 共 **9/9 模块 VERIFIED**，全部由独立 `parity-judge` 子代理执行 `recheck` / `run-tests` / `mark-verified` |
+| 模块封板 | Wave 0→4 共 **9/9 模块 VERIFIED**，全部由独立裁判子代理（按 `worker-recheck.md` 手册，走查会话命名为 `parity-judge`）执行 `recheck` / `run-tests` / `mark-verified` |
 | 文件映射覆盖 | `verify-map` 与 `verify-map --strict-new` 均为 **15/15（100%）** |
 | 对账核销 | 累计核销 **1 处 `MISSING`、2 处 `EXTRA`** |
 | 提测前终检 | `preflight --stack openwc` **HIGH: 0 \| MEDIUM: 0**，Vitest **20/20** 通过，Vite build 通过 |
@@ -200,7 +200,7 @@ node .github/skills/migrate-core/scripts/migrate.mjs probe-legacy --dir ../legac
 - **AI 按 `SKILL.md` 会做什么**（按 `SKILL.md` 规范说明）：先运行 `migrate.mjs plan --mode strict-parity --strategy auto`（默认 `strict-parity` 1:1 等价模式 + `auto` 策略；产品明确允许新需求变更时才用 `--mode spec-guided`），读取 `.migrate/migration-blueprint.md` 与 `.json`，把 **3 项待确认项**集中列给你**一次性拍板**（避免迁移途中反复停下问）：
   1. **`riskyLegacyPackages`**：标杆未安装的高风险/独有老依赖（保留兼容 / 替换为哪家 / 移除）。`fmk-demo` 本次共 7 项，其中 `react-router-dom` 在依赖替换表中标为 `NEEDS_DECISION`（标杆未检出路由库），需拍板替代路由方案。
   2. **`cycles`**：若存在循环依赖，确认先拆哪个公共接口/常量文件（`fmk-demo` 本次为 0 处，无需拆环）。
-  3. **`componentReuseMap`**：标为 `REUSE_CANDIDATE` 的高频公共组件（本次为 `ConfirmModal`、`StatusBadge`）**必须先完成 `props` / `events` / `slots` 契约核验**；仅当 `contractVerified === true` 才变 **`REUSE_EXEMPLAR_COMPONENT`** 强制复用，否则归入 **`MIGRATE_IN_WAVE_3`** 自主迁移。
+  3. **`componentReuseMap`**：若标杆存在同名自定义标签，高频公共组件会先标为 `REUSE_CANDIDATE`，**必须先完成 `props` / `events` / `slots` 契约核验**；仅当 `contractVerified === true` 才变 **`REUSE_EXEMPLAR_COMPONENT`** 强制复用，否则归入 **`MIGRATE_IN_WAVE_3`** 自主迁移（本次 `fmk-demo` 的 `ConfirmModal`、`StatusBadge` 因标杆未定义同名标签，直接归入 `MIGRATE_IN_WAVE_3`）。
   AI 会把拍板结果**写回 `.migrate/migration-blueprint.json`**（获准行为变更写入 `.parity/allowed-diffs.md`），随后提示你直接发 `/migrate-execute`（或发 `请按 .github/skills/migrate-execute/SKILL.md 执行迁移`）——总控会自动搭底座，并按波次派发独立子代理逐模块迁移、对账修复与独立裁判封板。
 
 **等价底层脚本命令**（供手动执行或核对；**只跑 CLI 不会自动完成** 3 项集中拍板与写回蓝图、以及后续子代理调度）。在 `demo-app/` 执行：
@@ -217,10 +217,10 @@ node .github/skills/migrate-core/scripts/migrate.mjs plan --mode strict-parity -
   - **路线与波次**：`react -> openwc` / `parallel-branch` / `strict-parity`，Wave 0→4 共 **9 个模块**（W0 `constants-tickets`/`utils-ticketutils` → W1 `auth-session`/`api-client` → W2 `store-tickets` → W3 `comp-confirmmodal`/`comp-statusbadge` → W4 `pages-tickets`/`app-entry`），循环依赖 0、路径冲突 0。
   - **依赖替换表**：`moment` → **`dayjs`**、`redux` / `react-redux` → **`@lit/context`**、`webpack` → **`vite`**（均为 `REPLACE`）；`react-router-dom` 因标杆未检出路由库而标为 **`NEEDS_DECISION`**。可继承标杆 AI 资产 `.github/copilot-instructions.md` 也会写入蓝图。
   - **`riskyLegacyPackages`（7 项高风险老包）**：`react`、`react-dom`、`react-router-dom`、`@babel/core`、`@babel/preset-env`、`@babel/preset-react`、`jest`——**换成什么或是否保留由你一次性拍板，工具不替你决定**。
-  - **组件复用映射（2 项）**：`ConfirmModal`、`StatusBadge`（各 2 处引用）先标为复用候选并指向 Wave 3，AI 核对契约后才正式复用。
+  - **组件复用映射（2 项）**：`ConfirmModal`、`StatusBadge`（各 2 处引用）因标杆未定义同名标签，蓝图直接标记为 `MIGRATE_IN_WAVE_3`（自主迁移，未触发 `REUSE_CANDIDATE`）。
 - **出错怎么办**：`--mode` 常用 `strict-parity` / `spec-guided`，`--strategy` 常用 `auto` / `parallel-branch` / `in-place`（`auto` 在本场景解析为 `parallel-branch`）；CLI **不校验取值白名单**，写错会被原样写入蓝图，请按列表填写；未知 flag（如 `--bogus`、`--help`）报 `未知参数: --...` 并以退出码 `1` 退出（按源码核对）。两个 CLI 都没有 `--help`，**不带参数运行**可打印全部子命令（退出码 `0`）。
 
-**想继续把这 9 个模块真正迁完**：直接照 [`Torres7707/fmk-demo` README](https://github.com/Torres7707/fmk-demo) 的完整演练手册逐步操作（内含 Wave 0→4 对账与独立裁判走查），或接本文主线 [步骤 4~8](#步骤-4搭好新底座并登记)（注意主线文字与输出示例来自 `shop-app` 历史同栈走查，套到 `fmk-demo` 时目录用 `demo-app/`、标杆用 `../exemplar-ref`、路线为 `react -> openwc`）。
+**想继续把这 9 个模块真正迁完**：直接照 [`Torres7707/fmk-demo` README](https://github.com/Torres7707/fmk-demo) 的「后续迁移主线指引」（含步骤 4~8 概览并回链本文），或直接接本文主线 [步骤 4~8](#步骤-4搭好新底座并登记)（注意主线文字与输出示例来自 `shop-app` 历史同栈走查，套到 `fmk-demo` 时目录用 `demo-app/`、标杆用 `../exemplar-ref`、路线为 `react -> openwc`）。
 
 **换成你自己的项目怎么替换**：把快 1~快 4 里的目标项目目录 `demo-app/`、老分支 worktree `../legacy-ref`、标杆目录 `../exemplar-ref` 分别换成你自己的目标新项目路径、老分支 worktree 路径和标杆目录路径（暂无独立标杆可把 `probe-exemplar` 的 `--dir` 写成 `.`），`git worktree add` 的分支名 `legacy` / `exemplar` 换成你自己的分支名即可；若新项目原本没有 `test.include` 配置，记得按主线步骤 2 限定单测范围。
 
@@ -1000,15 +1000,15 @@ npm run typecheck # scripts/typecheck-repo.mjs：parity-e2e.spec.ts 类型校验
 
 ### 本文档的验证状态
 什么时候看这里：判断 README 里某条命令、平台、技术栈或流程是「已经实跑验证过」还是「只核对了源码/尚未触发」，避免把未验证能力当成已承诺结果。
-**已验证**：本文命令与脚本输出均在 **bash** 下实跑验证（Windows / Linux 未在本次验证，见下），共有两条端到端实跑链路：
+**已验证**：本文标「实跑走查已验证」的命令与脚本输出均在 **bash** 下实跑验证（Windows / Linux 未在本次验证，见下；其余按 `SKILL.md` 规范或源码/单测核对的条目均已单独标明），共有两条端到端实跑链路：
 
 - **官方演练仓库 [`Torres7707/fmk-demo`](https://github.com/Torres7707/fmk-demo)（React 16 → Open-WC / Lit 3，9 模块跨栈）**：
   - 3 分钟轻路径已在干净临时目录重跑（隔离 `FMK_NEUTRALITY_HOME`）：普通默认分支 clone、直接以本地分支名 `legacy` / `exemplar` 挂双 worktree（`legacy-ref` / `exemplar-ref`）、套件复制与 `.gitignore` 追加后 `npm install`（`package-lock.json` 未变）→ 显式 `git add` → `guard-commit` → 本地 commit（工作区干净）。
   - 独立标杆 `probe-exemplar --dir ../exemplar-ref`：路线识别 `openwc` / Vite / `web-test-runner` / 标签前缀 `demo-`（6 个自定义标签），命中 7 类角色共 **11 条** `goldenSnippets`，识别自定义基类 **`BaseElement`** 与可继承 AI 资产 **`.github/copilot-instructions.md`**。
   - `probe-legacy --dir ../legacy-ref`：**15 文件 / 9 模块 / 0 循环依赖**、**2 个高频复用组件**（`ConfirmModal`、`StatusBadge`）。
   - `plan --mode strict-parity --strategy auto`：路线 **`react -> openwc`**、`parallel-branch`、9 波次模块、**7 个风险老包**；依赖映射含 `moment -> dayjs`、`redux`/`react-redux -> @lit/context`、`webpack -> vite`，`react-router-dom` 为 `NEEDS_DECISION`。
-  - 完整迁移走查（在临时目录完成，未污染远端分支）：Wave 0→4 共 **9/9 模块 VERIFIED**（全部由独立 `parity-judge` 子代理执行 `recheck` / `run-tests` / `mark-verified` 封板）；`verify-map` 与 `verify-map --strict-new` 均为 **15/15（100%）**；累计核销 **1 处 `MISSING`、2 处 `EXTRA`**；独立裁判真实打回并推动修复 **3 处 Lit 缺陷**（`&&` 渲染 `"false"` 字面量、`@property` 默认值条件误触发、store 覆写未保存表单输入）；`preflight --stack openwc` 为 **HIGH: 0 / MEDIUM: 0**，Vitest **20/20** 通过、Vite build 通过。
-  - 注：本节「快 3」「快 4」中 Skill 触发后的 AI 子代理精读补写 playbook 与三项集中拍板写回为**按对应 `SKILL.md` 规范说明**，各家编辑器内点击加载 prompt/skill 的界面路径未实测。
+  - 完整迁移走查（在临时目录完成，未污染远端分支）：Wave 0→4 共 **9/9 模块 VERIFIED**（全部由独立裁判子代理按 `worker-recheck.md` 执行 `recheck` / `run-tests` / `mark-verified` 封板）；`verify-map` 与 `verify-map --strict-new` 均为 **15/15（100%）**；累计核销 **1 处 `MISSING`、2 处 `EXTRA`**；独立裁判真实打回并推动修复 **3 处 Lit 缺陷**（`&&` 渲染 `"false"` 字面量、`@property` 默认值条件误触发、store 覆写未保存表单输入）；`preflight --stack openwc` 为 **HIGH: 0 / MEDIUM: 0**，Vitest **20/20** 通过、Vite build 通过。
+  - 注：上文「3 分钟体验路径」快 3、快 4 中 Skill 触发后的 AI 子代理精读补写 playbook 与三项集中拍板写回为**按对应 `SKILL.md` 规范说明**，各家编辑器内点击加载 prompt/skill 的界面路径未实测。
 - **历史同栈示例 `shop-app`（React 16 → React 18，6 模块同栈）**：6 个模块全部迁完并封板。两个 CLI 的子命令清单与下列子命令的用法已在实跑中验证：
   - **`migrate.mjs`**：`probe-exemplar` / `probe-legacy` / `plan` / `status` / `wave-next` / `start-migrate` / `codemod` / `mark-migrated` / `bootstrap-done` / `guard-commit`（干净通过、`--json`、暂存与工作区拦截 exit `2`、git 不可用 fail-closed exit `3`）/ `report`。
   - **`parity.mjs`**：`init` / `verify-map`（含 `--strict-new`）/ `next` / `status` / `audit` / `diagnose` / `verify-diagnosis` / `start-fix` / `mark-fixed` / `recheck` / `run-tests` / `mark-verified` / `reopen`（真实打回 1 次）/ `dirty-check` / `report` / `unblock-plan`（返回 0 阻塞）/ `preflight`（0 HIGH / 0 MEDIUM）/ `e2e-init` / `e2e-run`（只验证到「老服务起不来 → 退出码 4」）。
