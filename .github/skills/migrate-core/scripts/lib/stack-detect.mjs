@@ -52,6 +52,13 @@ function mostCommonTagPrefix(tags) {
   return best;
 }
 
+const OPENWC_IMPORT_RE =
+  /(?:from\s+|import\s+|require\s*\(\s*)['"](?:lit(?:\/[^'"]*)?|lit-element(?:\/[^'"]*)?|lit-html(?:\/[^'"]*)?|@open-wc\/[^'"]+)['"]/;
+const LIT_EXTENDS_RE = /\bextends\s+(?:[A-Za-z_$][A-Za-z0-9_$]*\.)?LitElement\b/;
+const CUSTOM_ELEMENT_DEC_RE = /@customElement\s*\(/;
+const LIT_CSS_IMPORT_RE =
+  /(?:import\s+(?!type\b)(?:[A-Za-z_$][A-Za-z0-9_$]*\s*,\s*)?\{[^}]*\bcss\b(?:\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)?[^}]*\}\s+from\s+['"](?:lit|lit-element)['"]|(?:const|let|var)\s+\{[^}]*\bcss\b[^}]*\}\s*=\s*require\s*\(\s*['"](?:lit|lit-element)['"]\s*\))/;
+
 export function detectStack(projectDir) {
   const absDir = path.resolve(projectDir);
   const pkgPath = path.join(absDir, 'package.json');
@@ -63,13 +70,13 @@ export function detectStack(projectDir) {
   const hasOpenWcDep =
     Boolean(allDeps.lit || allDeps['lit-element'] || allDeps['lit-html']) ||
     depKeys.some((d) => /^@open-wc\//.test(d));
-  const hasVueDep = Boolean(allDeps.vue);
-  const hasReactDep = Boolean(allDeps.react || allDeps['react-dom']);
+  const hasVueDep = Boolean(allDeps.vue || allDeps.nuxt);
+  const hasReactDep = Boolean(allDeps.react || allDeps['react-dom'] || allDeps.next);
 
   const srcRoot = fs.existsSync(path.join(absDir, 'src')) ? path.join(absDir, 'src') : absDir;
   const sampleFiles = collectAllSourceFiles(srcRoot, { cwd: absDir, includeVue: true }).slice(0, 200);
   let vueFileCount = 0;
-  let openWcHitCount = 0;
+  let openWcImportHits = 0;
   const baseClassCounter = new Map();
   const definedTags = new Set();
   const usedCustomTags = new Set();
@@ -86,10 +93,10 @@ export function detectStack(projectDir) {
       continue;
     }
     const meta = extractOpenWcMetadata(code);
-    if (meta.definedTags.length > 0 || /LitElement|\bcss`|\bhtml`/.test(code)) {
-      openWcHitCount++;
+    if (OPENWC_IMPORT_RE.test(code) || LIT_EXTENDS_RE.test(code) || CUSTOM_ELEMENT_DEC_RE.test(code)) {
+      openWcImportHits++;
     }
-    if (/\bcss`/.test(code)) shadowCss = true;
+    if (LIT_CSS_IMPORT_RE.test(code)) shadowCss = true;
     for (const t of meta.definedTags) definedTags.add(t);
     for (const t of meta.usedCustomTags) usedCustomTags.add(t);
     for (const b of meta.baseClasses) {
@@ -104,16 +111,35 @@ export function detectStack(projectDir) {
 
   let framework = 'vanilla';
   let frameworkVersion = null;
-  if (hasOpenWcDep || openWcHitCount >= 2 || definedTags.size >= 1) {
+  if (hasOpenWcDep) {
     framework = 'openwc';
     frameworkVersion = allDeps.lit || allDeps['lit-element'] || allDeps['lit-html'] || null;
-  } else if (hasVueDep || vueFileCount >= 1) {
+  } else if (hasVueDep) {
     framework = 'vue';
-    frameworkVersion = allDeps.vue || null;
+    frameworkVersion = allDeps.vue || allDeps.nuxt || null;
   } else if (hasReactDep) {
     framework = 'react';
-    frameworkVersion = allDeps.react || null;
+    frameworkVersion = allDeps.react || allDeps['react-dom'] || allDeps.next || null;
+  } else if (vueFileCount >= 1) {
+    framework = 'vue';
+    frameworkVersion = allDeps.vue || allDeps.nuxt || null;
+  } else if (openWcImportHits >= 1) {
+    framework = 'openwc';
+    frameworkVersion = allDeps.lit || allDeps['lit-element'] || allDeps['lit-html'] || null;
   }
+
+  const detectedFrameworks = [];
+  if (framework !== 'vanilla') detectedFrameworks.push(framework);
+  if ((hasOpenWcDep || openWcImportHits >= 1) && !detectedFrameworks.includes('openwc')) {
+    detectedFrameworks.push('openwc');
+  }
+  if ((hasVueDep || vueFileCount >= 1) && !detectedFrameworks.includes('vue')) {
+    detectedFrameworks.push('vue');
+  }
+  if (hasReactDep && !detectedFrameworks.includes('react')) {
+    detectedFrameworks.push('react');
+  }
+  const frameworks = detectedFrameworks.length > 0 ? detectedFrameworks : ['vanilla'];
 
   let bundler = 'unknown';
   if (allDeps.vite || fs.existsSync(path.join(absDir, 'vite.config.ts')) || fs.existsSync(path.join(absDir, 'vite.config.js'))) {
@@ -165,13 +191,13 @@ export function detectStack(projectDir) {
     unitTest = {
       framework: 'vitest',
       runCmd: 'npx vitest run',
-      targetedCmdTemplate: 'npx vitest related --run <files...> --passWithNoTests'
+      targetedCmdTemplate: 'npx vitest related --run <files...>'
     };
   } else if (allDeps.jest || allDeps['react-scripts'] || (scripts.test && scripts.test.includes('jest'))) {
     unitTest = {
       framework: 'jest',
       runCmd: 'npx jest',
-      targetedCmdTemplate: 'npx jest --findRelatedTests <files...> --passWithNoTests'
+      targetedCmdTemplate: 'npx jest --findRelatedTests <files...>'
     };
   } else if (scripts.test) {
     unitTest = {
@@ -191,6 +217,7 @@ export function detectStack(projectDir) {
 
   return {
     framework,
+    frameworks,
     frameworkVersion,
     bundler,
     typescript,

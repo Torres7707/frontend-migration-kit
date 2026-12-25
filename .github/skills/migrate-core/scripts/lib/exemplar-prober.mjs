@@ -76,17 +76,75 @@ function pickGoldenSnippets(absDir, srcRoot) {
   return byRole;
 }
 
+function extractComponentContracts(absDir, srcRoot) {
+  const absSrc = path.resolve(absDir, srcRoot);
+  const sourceFiles = collectAllSourceFiles(absSrc, { cwd: absDir, includeVue: true });
+  const contracts = {};
+
+  for (const f of sourceFiles) {
+    let code = '';
+    try {
+      code = fs.readFileSync(f, 'utf8');
+    } catch {
+      continue;
+    }
+    const meta = extractOpenWcMetadata(code);
+    if (!meta.definedTags.length) continue;
+
+    const props = new Set(meta.reactiveProps || []);
+    let m;
+
+    const staticPropsBlockRe = /\bstatic\s+(?:get\s+)?properties\s*(?:\(\s*\)\s*\{\s*return\s*|=\s*)\{([\s\S]*?)\}/g;
+    while ((m = staticPropsBlockRe.exec(code)) !== null) {
+      const keyRe = /['"]?([A-Za-z_$][A-Za-z0-9_$]*)['"]?\s*:\s*\{/g;
+      let km;
+      while ((km = keyRe.exec(m[1])) !== null) props.add(km[1]);
+    }
+
+    const observedRe = /\bobservedAttributes\s*(?:\(\s*\)\s*\{\s*return\s*|=\s*)\[([\s\S]*?)\]/g;
+    while ((m = observedRe.exec(code)) !== null) {
+      const strRe = /['"]([a-zA-Z0-9_-]+)['"]/g;
+      let sm;
+      while ((sm = strRe.exec(m[1])) !== null) props.add(sm[1]);
+    }
+
+    const events = new Set();
+    const evtRe = /\bdispatchEvent\s*\(\s*new\s+(?:CustomEvent|Event)\s*\(\s*['"]([^'"]+)['"]/g;
+    while ((m = evtRe.exec(code)) !== null) events.add(m[1]);
+
+    const slots = new Set();
+    const slotRe = /<slot\b([^>]*)>/gi;
+    while ((m = slotRe.exec(code)) !== null) {
+      const nameMatch = (m[1] || '').match(/\bname\s*=\s*['"]([^'"]+)['"]/i);
+      slots.add(nameMatch ? nameMatch[1] : 'default');
+    }
+
+    for (const tag of meta.definedTags) {
+      const prev = contracts[tag] || { props: [], events: [], slots: [] };
+      contracts[tag] = {
+        props: [...new Set([...prev.props, ...props])].sort(),
+        events: [...new Set([...prev.events, ...events])].sort(),
+        slots: [...new Set([...prev.slots, ...slots])].sort()
+      };
+    }
+  }
+  return contracts;
+}
+
 export function probeExemplar({ primaryDir, extraDirs = [] }) {
   const absPrimary = path.resolve(CWD, primaryDir);
   if (!fs.existsSync(absPrimary)) {
-    console.error(`❌ 未找到标杆新项目目录: ${primaryDir}`);
-    process.exit(1);
+    const err = new Error(`未找到标杆新项目目录: ${primaryDir}`);
+    err.exitCode = 1;
+    throw err;
   }
 
   const stack = detectStack(absPrimary);
   const goldenSnippets = pickGoldenSnippets(absPrimary, stack.sourceRoot);
   const extras = [];
-  const mergedCustomTags = new Set([...stack.definedElementTags, ...stack.usedCustomTags]);
+  const mergedDefinedTags = new Set(stack.definedElementTags || []);
+  const mergedUsedTags = new Set(stack.usedCustomTags || []);
+  const mergedContracts = { ...extractComponentContracts(absPrimary, stack.sourceRoot) };
   const mergedBaseClasses = new Map(stack.customBaseClasses.map((b) => [`${b.name}|${b.source || ''}`, b]));
   const mergedAiAssets = new Set(stack.existingAiAssets);
 
@@ -98,12 +156,22 @@ export function probeExemplar({ primaryDir, extraDirs = [] }) {
     }
     const exStack = detectStack(absEx);
     const exSnippets = pickGoldenSnippets(absEx, exStack.sourceRoot);
+    const exContracts = extractComponentContracts(absEx, exStack.sourceRoot);
     extras.push({
       dir: toPosixRel(CWD, absEx) || ex,
       framework: exStack.framework,
       goldenSnippets: exSnippets
     });
-    for (const t of [...exStack.definedElementTags, ...exStack.usedCustomTags]) mergedCustomTags.add(t);
+    for (const t of exStack.definedElementTags || []) mergedDefinedTags.add(t);
+    for (const t of exStack.usedCustomTags || []) mergedUsedTags.add(t);
+    for (const [tag, c] of Object.entries(exContracts)) {
+      const prev = mergedContracts[tag] || { props: [], events: [], slots: [] };
+      mergedContracts[tag] = {
+        props: [...new Set([...prev.props, ...c.props])].sort(),
+        events: [...new Set([...prev.events, ...c.events])].sort(),
+        slots: [...new Set([...prev.slots, ...c.slots])].sort()
+      };
+    }
     for (const b of exStack.customBaseClasses) {
       const k = `${b.name}|${b.source || ''}`;
       if (!mergedBaseClasses.has(k)) mergedBaseClasses.set(k, b);
@@ -111,17 +179,25 @@ export function probeExemplar({ primaryDir, extraDirs = [] }) {
     for (const a of exStack.existingAiAssets) mergedAiAssets.add(a);
   }
 
-  // Strip full dependency versions only? Keep map minus secrets (package.json deps never contain secrets)
+  const definedElementTags = [...mergedDefinedTags].sort();
+  const usedCustomTags = [...mergedUsedTags].sort();
+  const knownCustomTags = [...new Set([...definedElementTags, ...usedCustomTags])].sort();
+
   const commitConvention = detectCommitConvention(fs.existsSync(path.join(CWD, '.git')) ? CWD : absPrimary);
 
   const profile = {
     probedAt: new Date().toISOString(),
     primaryDir: toPosixRel(CWD, absPrimary) || '.',
     extraDirs: extras.map((e) => e.dir),
+    definedElementTags,
+    usedCustomTags,
+    componentContracts: mergedContracts,
     stack: {
       ...stack,
+      definedElementTags,
+      usedCustomTags,
       customBaseClasses: [...mergedBaseClasses.values()],
-      knownCustomTags: [...mergedCustomTags].sort(),
+      knownCustomTags,
       existingAiAssets: [...mergedAiAssets].sort()
     },
     goldenSnippets,
@@ -144,7 +220,7 @@ export function probeExemplar({ primaryDir, extraDirs = [] }) {
     `- 状态管理：\`${stack.stateLib}\` | 路由：\`${stack.routerLib}\` | 样式体系：\`${stack.styleSystem}\``,
     `- 单测框架：\`${stack.unitTest.framework}\`（定向命令模板：\`${stack.unitTest.targetedCmdTemplate || '无'}\`）`,
     `- 构建/校验：\`${stack.typecheckCmd || '无'}\` / \`${stack.buildCmd || '无'}\``,
-    `- 自定义组件标签前缀：\`${stack.customElementTagPrefix || '无'}\` | 已知自定义标签：${profile.stack.knownCustomTags.length} 个`,
+    `- 自定义组件标签前缀：\`${stack.customElementTagPrefix || '无'}\` | 已定义标签：${definedElementTags.length} 个 | 引用外部标签：${usedCustomTags.length} 个`,
     `- 继承的自定义基类：${profile.stack.customBaseClasses.length ? profile.stack.customBaseClasses.map((b) => `\`${b.name}\`${b.source ? ` (${b.source})` : ''}`).join(', ') : '无'}`,
     `- 可直接继承的 AI 资产（Skills / Instructions）：${profile.stack.existingAiAssets.length ? profile.stack.existingAiAssets.map((a) => `\`${a}\``).join(', ') : '无'}`,
     '',
