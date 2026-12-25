@@ -1526,18 +1526,12 @@ function fileBelongsToModule(relFilePath, mod) {
 
 function getSessionDirtyFiles(mod, modState, allDirty) {
   const preExisting = new Set(modState?.preFixDirtyFiles || []);
+  const belongsToMod = (d) =>
+    fileBelongsToModule(d.path, mod) || Boolean(d.origPath && fileBelongsToModule(d.origPath, mod));
   if (modState?.status === 'FIXING') {
-    return allDirty.filter(
-      (d) =>
-        !preExisting.has(d.path) &&
-        (fileBelongsToModule(d.path, mod) ||
-          isTestFilePath(d.path) ||
-          Boolean(d.origPath && (fileBelongsToModule(d.origPath, mod) || isTestFilePath(d.origPath))))
-    );
+    return allDirty.filter((d) => !preExisting.has(d.path) && belongsToMod(d));
   }
-  return allDirty.filter(
-    (d) => fileBelongsToModule(d.path, mod) || Boolean(d.origPath && fileBelongsToModule(d.origPath, mod))
-  );
+  return allDirty.filter(belongsToMod);
 }
 
 function isAllowedResumeDirtyFile(relFilePath, mod, preExistingSet) {
@@ -2449,7 +2443,7 @@ function cmdVerifyDiagnosis(modName) {
   );
 }
 
-const SHELL_METACHAR_RE = /(?:;|&&|\|\||\||`|\$\(|>|<|\r|\n)/;
+const SHELL_METACHAR_RE = /[;&|^()<>%!`\r\n]|\$\(/;
 
 function tokenizeCommand(cmdStr) {
   const tokens = [];
@@ -2518,7 +2512,7 @@ function cmdRunTests(modName, flags = {}, passthrough = []) {
     argv = [...passthrough];
   } else if (typeof flags.cmd === 'string' && flags.cmd.trim()) {
     if (SHELL_METACHAR_RE.test(flags.cmd)) {
-      throw makeCliError('拒绝执行含 shell 元字符的 --cmd 命令（禁止 ; && || | ` $( > < 换行）', 1);
+      throw makeCliError('拒绝执行含 shell 元字符的 --cmd 命令（禁止 ; & | ^ ( ) < > % ! ` $( 换行）', 1);
     }
     argv = tokenizeCommand(flags.cmd.trim());
   } else {

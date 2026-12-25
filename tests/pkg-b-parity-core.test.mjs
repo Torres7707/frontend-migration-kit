@@ -691,3 +691,82 @@ test('P0-7, P1-5 & P2-7: preflight scans .vue hotspots, Pinia defineStore, multi
     repo.cleanup();
   }
 });
+
+test('FIX: run-tests --cmd rejects Windows cmd and POSIX metacharacters (&, ^, (, ), %ENV%, !)', () => {
+  const repo = initTempGitRepo({
+    'old/t.js': 'export const t = 1;\n',
+    'src/t.ts': 'export const t = 1;\n',
+    'pass-jest.mjs': "console.log('Tests: 1 passed, 1 total');\n"
+  });
+  try {
+    writeBaseParity(repo.dir, {
+      modules: [{ name: 'mod-t', layer: 1, summary: 't', oldPaths: ['old/t.js'], newPaths: ['src/t.ts'] }],
+      unitTest: { framework: 'jest', runCmd: 'node pass-jest.mjs' }
+    });
+    commitAll(repo.dir, 'chore: init');
+
+    const dangerous = [
+      ['lone &', 'node pass-jest.mjs & echo pwn'],
+      ['caret ^', 'node pass-jest.mjs ^echo'],
+      ['open paren (', 'node pass-jest.mjs ('],
+      ['close paren )', 'node pass-jest.mjs )'],
+      ['percent env %ENV%', 'node %COMSPEC%'],
+      ['bang !', 'node !PATH!']
+    ];
+    for (const [label, cmdStr] of dangerous) {
+      const res = runCli(PARITY_SCRIPT, ['run-tests', 'mod-t', '--cmd', cmdStr], { cwd: repo.dir });
+      assert.equal(
+        res.status,
+        1,
+        `Expected exit 1 rejecting ${label} (${cmdStr}), got status=${res.status}\nstdout=${res.stdout}\nstderr=${res.stderr}`
+      );
+      assert.match(res.stderr, /shell 元字符/, `Expected shell metachar rejection message for ${label}`);
+    }
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('FIX: quarantine in FIXING preserves unrelated tests/other.test.ts while quarantining module files and sibling tests', () => {
+  const repo = initTempGitRepo({
+    'old/m.js': 'export const m = 1;\n',
+    'src/m.ts': 'export const m = 1;\n'
+  });
+  try {
+    writeBaseParity(repo.dir, {
+      modules: [{ name: 'mod-m', layer: 1, summary: 'm', oldPaths: ['old/m.js'], newPaths: ['src/m.ts'] }],
+      state: { modules: { 'mod-m': { status: 'FIXING', preFixDirtyFiles: [] } } }
+    });
+    commitAll(repo.dir, 'chore: init');
+
+    writeFile(repo.dir, 'src/m.ts', 'export const m = 2;\n');
+    writeFile(repo.dir, 'src/m.test.ts', 'export const siblingTest = true;\n');
+    writeFile(repo.dir, 'tests/other.test.ts', 'export const unrelatedTest = true;\n');
+
+    const qRes = runCli(PARITY_SCRIPT, ['quarantine', 'mod-m', '--reason', 'fixing fail'], { cwd: repo.dir });
+    assert.equal(qRes.status, 0, qRes.stderr + qRes.stdout);
+
+    assert.equal(
+      fs.existsSync(path.join(repo.dir, 'tests/other.test.ts')),
+      true,
+      'Unrelated tests/other.test.ts must not be deleted by quarantine'
+    );
+    assert.equal(
+      fs.readFileSync(path.join(repo.dir, 'tests/other.test.ts'), 'utf8'),
+      'export const unrelatedTest = true;\n'
+    );
+    assert.equal(
+      fs.existsSync(path.join(repo.dir, '.parity/quarantine/mod-m-untracked/tests/other.test.ts')),
+      false,
+      'Unrelated tests/other.test.ts must not be backed up into module quarantine'
+    );
+    assert.equal(fs.readFileSync(path.join(repo.dir, 'src/m.ts'), 'utf8'), 'export const m = 1;\n');
+    assert.equal(fs.existsSync(path.join(repo.dir, 'src/m.test.ts')), false);
+    assert.equal(
+      fs.readFileSync(path.join(repo.dir, '.parity/quarantine/mod-m-untracked/src/m.test.ts'), 'utf8'),
+      'export const siblingTest = true;\n'
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
