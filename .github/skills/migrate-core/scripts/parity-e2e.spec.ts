@@ -9,6 +9,7 @@ const CHANNEL = process.env.PW_CHANNEL || 'chrome'; // 离线或受限环境可�
 const BROWSER_PATH = process.env.PARITY_BROWSER_PATH || '';
 const HEADLESS = process.env.PARITY_HEADED !== '1';
 const ALLOW_REAL_WRITES = process.env.PARITY_ALLOW_REAL_WRITES === '1';
+const ALLOW_STALE_GOLDEN = process.env.PARITY_ALLOW_STALE_GOLDEN === '1';
 const VISUAL_CHECK = process.env.PARITY_VISUAL_CHECK === '1';
 const LEGACY_HEAD = process.env.PARITY_LEGACY_HEAD || null;
 const DATA_DIR = process.env.PARITY_DATA_DIR || '.parity'; // 快照/HAR/登录态目录
@@ -147,14 +148,49 @@ function isSensitiveKey(key: string): boolean {
   return SENSITIVE_KEY_RE.test(String(key || '').trim());
 }
 
-function redactSensitiveText(raw: string): string {
+function redactMultipartText(raw: string): string {
+  return String(raw || '').replace(
+    /(Content-Disposition\s*:\s*form-data\b[^\r\n]*?\bname\s*=\s*(["']?)([^"';\r\n]+)\2[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*?\r?\n)([\s\S]*?)(?=\r?\n--|$)/gi,
+    (full: string, header: string, _q: string, fieldName: string) => {
+      if (isSensitiveKey(fieldName)) {
+        return `${header}[REDACTED]`;
+      }
+      return full;
+    }
+  );
+}
+
+function redactFormUrlEncoded(raw: string): string {
   return String(raw || '')
+    .split('&')
+    .map((part) => {
+      const eqIdx = part.indexOf('=');
+      if (eqIdx === -1) return part;
+      const rawKey = part.slice(0, eqIdx);
+      let decodedKey = rawKey;
+      try {
+        decodedKey = decodeURIComponent(rawKey.replace(/\+/g, ' '));
+      } catch {}
+      if (isSensitiveKey(decodedKey) || isSensitiveKey(rawKey)) {
+        return `${rawKey}=[REDACTED]`;
+      }
+      return part;
+    })
+    .join('&');
+}
+
+function redactSensitiveText(raw: string): string {
+  const kvKey =
+    '[A-Za-z0-9_.-]*(?:authorization|set-cookie|cookie|x-auth-token|x-csrf-token|x-xsrf-token|password|passwd|secret|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|token)[A-Za-z0-9_.-]*';
+  const quotedKvRe = new RegExp(`(['"]?)\\b(${kvKey})\\1(\\s*[:=]\\s*)(['"])(?:\\\\.|(?!\\4)[^\\\\])*\\4`, 'gi');
+  const unquotedKvRe = new RegExp(
+    `\\b(${kvKey})(\\s*[:=]\\s*)(?!['"]|\\[REDACTED\\]|Bearer\\s+\\[REDACTED\\])[^\\s,;)}\\]&"']+`,
+    'gi'
+  );
+  return redactMultipartText(raw)
     .replace(/\bBearer\s+[^\s'",;)}\]]+/gi, 'Bearer [REDACTED]')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b/g, '[REDACTED]')
-    .replace(
-      /(['"]?)\b(authorization|set-cookie|cookie|x-auth-token|x-csrf-token|x-xsrf-token|password|passwd|secret|access_token|refresh_token|id_token|api_?key|token)\1(\s*[:=]\s*)(['"])(?:\\.|(?!\4)[^\\])*\4/gi,
-      '$1$2$1$3$4[REDACTED]$4'
-    )
+    .replace(quotedKvRe, '$1$2$1$3$4[REDACTED]$4')
     .replace(
       /(^|[ \t])(authorization|set-cookie|cookie|x-auth-token|x-csrf-token|x-xsrf-token)(\s*:\s*)(?!['"])([^\r\n'"]+)/gim,
       (_m, lead: string, key: string, sep: string, val: string) => {
@@ -162,10 +198,7 @@ function redactSensitiveText(raw: string): string {
         return `${lead}${key}${sep}[REDACTED]`;
       }
     )
-    .replace(
-      /\b(authorization|set-cookie|cookie|x-auth-token|x-csrf-token|x-xsrf-token|password|passwd|secret|access_token|refresh_token|id_token|api_?key|token)(\s*[:=]\s*)(?!['"]|\[REDACTED\]|Bearer\s+\[REDACTED\])[^\s,;)}\]&"']+/gi,
-      '$1$2[REDACTED]'
-    );
+    .replace(unquotedKvRe, '$1$2[REDACTED]');
 }
 
 function redactSensitiveObject(val: unknown, seen: WeakSet<object> = new WeakSet()): unknown {
@@ -213,6 +246,25 @@ function redactUrlQuery(rawUrl: string): string {
   }
 }
 
+function redactBodyText(text: string, mimeType?: string): string {
+  const mt = String(mimeType || '').toLowerCase();
+  if (mt.includes('application/x-www-form-urlencoded')) {
+    return redactFormUrlEncoded(text);
+  }
+  if (mt.includes('multipart/form-data')) {
+    return redactSensitiveText(text);
+  }
+  try {
+    const parsed = JSON.parse(text);
+    return JSON.stringify(redactSensitiveObject(parsed));
+  } catch {
+    if (/^[^=\s{}[\]]+=[^&\r\n]*(?:&[^=\s{}[\]]+=[^&\r\n]*)*$/.test(text.trim())) {
+      return redactFormUrlEncoded(text);
+    }
+    return redactSensitiveText(text);
+  }
+}
+
 function redactHarFileOnDisk(harPath: string): void {
   if (!fs.existsSync(harPath)) return;
   try {
@@ -224,7 +276,7 @@ function redactHarFileOnDisk(harPath: string): void {
             headers?: Array<{ name: string; value: string }>;
             cookies?: Array<{ name: string; value: string }>;
             queryString?: Array<{ name: string; value: string }>;
-            postData?: { text?: string; params?: Array<{ name: string; value: string }> };
+            postData?: { mimeType?: string; text?: string; params?: Array<{ name: string; value: string }> };
           };
           response?: {
             headers?: Array<{ name: string; value: string }>;
@@ -234,8 +286,10 @@ function redactHarFileOnDisk(harPath: string): void {
         }>;
       };
     };
-    const entries = har?.log?.entries || [];
-    for (const entry of entries) {
+    if (!har || !har.log || !Array.isArray(har.log.entries)) {
+      throw new Error('HAR structure missing log.entries array');
+    }
+    for (const entry of har.log.entries) {
       if (entry.request) {
         if (entry.request.url) entry.request.url = redactUrlQuery(entry.request.url);
         if (Array.isArray(entry.request.headers)) {
@@ -255,12 +309,7 @@ function redactHarFileOnDisk(harPath: string): void {
         }
         if (entry.request.postData) {
           if (typeof entry.request.postData.text === 'string') {
-            try {
-              const parsed = JSON.parse(entry.request.postData.text);
-              entry.request.postData.text = JSON.stringify(redactSensitiveObject(parsed));
-            } catch {
-              entry.request.postData.text = redactSensitiveText(entry.request.postData.text);
-            }
+            entry.request.postData.text = redactBodyText(entry.request.postData.text, entry.request.postData.mimeType);
           }
           if (Array.isArray(entry.request.postData.params)) {
             entry.request.postData.params = entry.request.postData.params.map((p) => ({
@@ -281,18 +330,18 @@ function redactHarFileOnDisk(harPath: string): void {
           entry.response.cookies = entry.response.cookies.map((c) => ({ name: c.name, value: '[REDACTED]' }));
         }
         if (entry.response.content && typeof entry.response.content.text === 'string') {
-          try {
-            const parsed = JSON.parse(entry.response.content.text);
-            entry.response.content.text = JSON.stringify(redactSensitiveObject(parsed));
-          } catch {
-            entry.response.content.text = redactSensitiveText(entry.response.content.text);
-          }
+          entry.response.content.text = redactBodyText(entry.response.content.text, entry.response.content.mimeType);
         }
       }
     }
     fs.writeFileSync(harPath, JSON.stringify(har, null, 2) + '\n', 'utf8');
-  } catch {
-    // Keep best-effort redaction without masking primary browser errors
+  } catch (err) {
+    // Fail closed: remove unredacted/corrupt HAR from disk and abort recording
+    try {
+      fs.rmSync(harPath, { force: true });
+    } catch {}
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`PARITY_HAR_REDACTION_FAILED: HAR 脱敏失败，已删除原始文件 (${msg})`);
   }
 }
 
@@ -663,6 +712,7 @@ async function runWithCapture(
 
   let browser: Browser | null = null;
   let context: BrowserContext | null = null;
+  let harRedacted = false;
   let writeBlockedError: Error | null = null;
   let authExpiredError: Error | null = null;
   const outboundApis: CapturedCall[] = [];
@@ -812,12 +862,14 @@ async function runWithCapture(
     context = null;
     if (MODE === 'record') {
       redactHarFileOnDisk(harPath);
+      harRedacted = true;
     }
   } finally {
     await context?.close().catch(() => {});
     await browser?.close().catch(() => {});
-    if (MODE === 'record' && fs.existsSync(harPath)) {
+    if (MODE === 'record' && !harRedacted && fs.existsSync(harPath)) {
       redactHarFileOnDisk(harPath);
+      harRedacted = true;
     }
   }
 
@@ -835,16 +887,33 @@ async function runWithCapture(
     updateGoldenManifest(caseName, recordedAt);
   } else {
     if (fs.existsSync(manifestPath)) {
-      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as { schemaVersion?: number };
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+        schemaVersion?: number;
+        legacyHead?: string | null;
+        cases?: Record<string, { legacyHead?: string | null }>;
+      };
       expect(manifest.schemaVersion, 'golden manifest schemaVersion 必须为 2').toBe(2);
+      if (LEGACY_HEAD && !ALLOW_STALE_GOLDEN) {
+        expect(manifest.legacyHead, 'golden manifest legacyHead 与当前老分支不一致，请重录或传 PARITY_ALLOW_STALE_GOLDEN=1').toBe(
+          LEGACY_HEAD
+        );
+        const caseMeta = manifest.cases ? manifest.cases[caseName] : undefined;
+        expect(caseMeta?.legacyHead, `用例 ${caseName} legacyHead 与当前老分支不一致`).toBe(LEGACY_HEAD);
+      }
     }
     const golden = JSON.parse(fs.readFileSync(goldenPath, 'utf8')) as {
       schemaVersion?: number;
+      legacyHead?: string | null;
       outboundApis: CapturedCall[];
       ariaTree: unknown;
       storage: unknown;
     };
     expect(golden.schemaVersion, 'golden 快照 schemaVersion 必须为 2，请重录 --mode record').toBe(2);
+    if (LEGACY_HEAD && !ALLOW_STALE_GOLDEN) {
+      expect(golden.legacyHead, 'golden 快照 legacyHead 与当前老分支不一致，请重录或传 PARITY_ALLOW_STALE_GOLDEN=1').toBe(
+        LEGACY_HEAD
+      );
+    }
     if (JSON.stringify(snapshot.outboundApis) !== JSON.stringify(golden.outboundApis)) {
       console.error(`[${caseName}] API 调用序列差异（老: ${golden.outboundApis.length} 条, 新: ${snapshot.outboundApis.length} 条）:`);
       const maxLen = Math.max(golden.outboundApis.length, snapshot.outboundApis.length);

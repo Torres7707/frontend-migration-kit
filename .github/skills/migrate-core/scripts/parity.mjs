@@ -3596,15 +3596,36 @@ function isSensitiveKey(key) {
   return SENSITIVE_KEY_EXACT_RE.test(k) || SENSITIVE_KEY_BROAD_RE.test(k);
 }
 
+function redactMultipartText(raw) {
+  if (raw === null || raw === undefined) return '';
+  return String(raw).replace(
+    /(Content-Disposition\s*:\s*form-data\b[^\r\n]*?\bname\s*=\s*(["']?)([^"';\r\n]+)\2[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*?\r?\n)([\s\S]*?)(?=\r?\n--|$)/gi,
+    (full, header, _q, fieldName) => {
+      if (
+        /(?:authorization|cookie|set-cookie|x-auth-token|x-csrf-token|x-xsrf-token|password|passwd|secret|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|token)/i.test(
+          fieldName.trim()
+        )
+      ) {
+        return `${header}[REDACTED]`;
+      }
+      return full;
+    }
+  );
+}
+
 function redactSensitiveText(raw) {
   if (raw === null || raw === undefined) return '';
-  return String(raw)
+  const kvKey =
+    '[A-Za-z0-9_.-]*(?:authorization|set-cookie|cookie|x-auth-token|x-csrf-token|x-xsrf-token|password|passwd|secret|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|token)[A-Za-z0-9_.-]*';
+  const quotedKvRe = new RegExp(`(['"]?)\\b(${kvKey})\\1(\\s*[:=]\\s*)(['"])(?:\\\\.|(?!\\4)[^\\\\])*\\4`, 'gi');
+  const unquotedKvRe = new RegExp(
+    `\\b(${kvKey})(\\s*[:=]\\s*)(?!['"]|\\[REDACTED\\]|Bearer\\s+\\[REDACTED\\])[^\\s,;)}\\]&"']+`,
+    'gi'
+  );
+  return redactMultipartText(raw)
     .replace(/\bBearer\s+[^\s'",;)}\]]+/gi, 'Bearer [REDACTED]')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b/g, '[REDACTED]')
-    .replace(
-      /(['"]?)\b(authorization|set-cookie|cookie|x-auth-token|x-csrf-token|x-xsrf-token|password|passwd|secret|access_token|refresh_token|id_token|api_?key|token)\1(\s*[:=]\s*)(['"])(?:\\.|(?!\4)[^\\])*\4/gi,
-      '$1$2$1$3$4[REDACTED]$4'
-    )
+    .replace(quotedKvRe, '$1$2$1$3$4[REDACTED]$4')
     .replace(
       /(^|[ \t])(authorization|set-cookie|cookie|x-auth-token|x-csrf-token|x-xsrf-token)(\s*:\s*)(?!['"])([^\r\n'"]+)/gim,
       (_m, lead, key, sep, val) => {
@@ -3613,10 +3634,7 @@ function redactSensitiveText(raw) {
         return `${lead}${key}${sep}[REDACTED]`;
       }
     )
-    .replace(
-      /\b(authorization|set-cookie|cookie|x-auth-token|x-csrf-token|x-xsrf-token|password|passwd|secret|access_token|refresh_token|id_token|api_?key|token)(\s*[:=]\s*)(?!['"]|\[REDACTED\]|Bearer\s+\[REDACTED\])[^\s,;)}\]&"']+/gi,
-      '$1$2[REDACTED]'
-    );
+    .replace(unquotedKvRe, '$1$2[REDACTED]');
 }
 
 function redactSensitiveObject(val, seen = new WeakSet()) {
@@ -4196,6 +4214,27 @@ function makeE2eError(code, status, message, exitCode, historyAction = null) {
   return err;
 }
 
+function canonicalizeWithMissingTail(targetPath) {
+  let cur = path.resolve(targetPath);
+  const missingSegments = [];
+  while (true) {
+    if (fs.existsSync(cur)) {
+      try {
+        const realExisting = fs.realpathSync(cur);
+        return missingSegments.length > 0 ? path.join(realExisting, ...missingSegments) : realExisting;
+      } catch {
+        return path.resolve(targetPath);
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      return path.resolve(targetPath);
+    }
+    missingSegments.unshift(path.basename(cur));
+    cur = parent;
+  }
+}
+
 function resolveTargetDirInfo(dirArg, baseDir = CWD) {
   const targetDir = path.resolve(baseDir, dirArg || '../parity-e2e');
   const checkPair = (a, b) => {
@@ -4205,13 +4244,11 @@ function resolveTargetDirInfo(dirArg, baseDir = CWD) {
     return { rel, isSame, isInside: isSame || !isOutside };
   };
   let info = checkPair(baseDir, targetDir);
-  if (!info.isInside && fs.existsSync(targetDir)) {
-    try {
-      const realBase = fs.realpathSync(baseDir);
-      const realTarget = fs.realpathSync(targetDir);
-      const realInfo = checkPair(realBase, realTarget);
-      if (realInfo.isInside) info = realInfo;
-    } catch {}
+  if (!info.isInside) {
+    const realBase = canonicalizeWithMissingTail(baseDir);
+    const realTarget = canonicalizeWithMissingTail(targetDir);
+    const realInfo = checkPair(realBase, realTarget);
+    if (realInfo.isInside) info = realInfo;
   }
   return {
     targetDir,
@@ -4358,7 +4395,9 @@ function extractConfigHints(projectDir) {
 }
 
 function detectProjectAuthProfile(config, { refresh = false } = {}) {
-  const existing = refresh ? {} : readJson(E2E_AUTH_PROFILE_PATH, {});
+  const rawExisting = refresh ? {} : readJson(E2E_AUTH_PROFILE_PATH, {});
+  const existing = rawExisting && typeof rawExisting === 'object' && !Array.isArray(rawExisting) ? rawExisting : {};
+  const baseProfile = refresh ? {} : structuredClone(existing);
   const seedSet = (arr, filterFn = null) => {
     const s = new Set();
     if (Array.isArray(arr)) {
@@ -4369,6 +4408,26 @@ function detectProjectAuthProfile(config, { refresh = false } = {}) {
       }
     }
     return s;
+  };
+  const mergeProfileArray = (existingArr, detectedSet, { dropNoneWhenNonEmpty = false } = {}) => {
+    const nonStrings = Array.isArray(existingArr) ? existingArr.filter((x) => typeof x !== 'string') : [];
+    const strSet = new Set();
+    if (Array.isArray(existingArr)) {
+      for (const item of existingArr) {
+        if (typeof item === 'string' && item.trim()) strSet.add(item);
+      }
+    }
+    for (const item of detectedSet) {
+      if (typeof item === 'string' && item.trim()) strSet.add(item);
+    }
+    let strings = [...strSet];
+    if (dropNoneWhenNonEmpty) {
+      const nonNone = strings.filter((x) => x !== 'none');
+      if (nonNone.length > 0 || nonStrings.length > 0) strings = nonNone;
+      else if (strings.length === 0) strings = ['none'];
+    }
+    strings.sort();
+    return [...strings, ...nonStrings];
   };
   const mechanisms = seedSet(existing.mechanisms, (m) => m !== 'none');
   let usesCookies = Boolean(existing.usesCookies);
@@ -4496,32 +4555,32 @@ function detectProjectAuthProfile(config, { refresh = false } = {}) {
   if (hasFormLoginRoute && !mechanisms.has('oauth-sso')) {
     mechanisms.add('form-login');
   }
-  const mechList = mechanisms.size > 0 ? [...mechanisms].sort() : ['none'];
-  const existingPorts = existing.detectedPorts && typeof existing.detectedPorts === 'object' ? existing.detectedPorts : {};
+  const mergedMechanisms = mergeProfileArray(baseProfile.mechanisms, mechanisms, { dropNoneWhenNonEmpty: true });
+  const existingPorts =
+    baseProfile.detectedPorts && typeof baseProfile.detectedPorts === 'object' && !Array.isArray(baseProfile.detectedPorts)
+      ? baseProfile.detectedPorts
+      : {};
   const mergedPorts = {
+    ...existingPorts,
     oldPort: existingPorts.oldPort !== undefined && existingPorts.oldPort !== null ? existingPorts.oldPort : legacyHints.port,
     newPort: existingPorts.newPort !== undefined && existingPorts.newPort !== null ? existingPorts.newPort : newHints.port
   };
-  const hasManualNeedsAuth = !refresh && typeof existing.manualNeedsAuth === 'boolean';
+  const hasManualNeedsAuth = !refresh && typeof baseProfile.manualNeedsAuth === 'boolean';
   const profile = {
+    ...baseProfile,
     detectedAt: new Date().toISOString(),
-    mechanisms: mechList,
-    needsAuth: hasManualNeedsAuth ? existing.manualNeedsAuth : mechList.some((x) => x !== 'none'),
+    mechanisms: mergedMechanisms,
+    needsAuth: hasManualNeedsAuth ? baseProfile.manualNeedsAuth : mergedMechanisms.some((x) => x !== 'none'),
     usesCookies,
-    localStorageKeys: [...localStorageKeys].sort(),
-    sessionStorageKeys: [...sessionStorageKeys].sort(),
-    authRoutes: [...authRoutes].sort(),
-    customAuthRoutes: [...customAuthRoutes].sort(),
-    authEndpoints: [...authEndpoints].sort(),
-    loginHosts: [...loginHosts].sort(),
-    devProxyPrefixes: [...devProxyPrefixes].sort(),
+    localStorageKeys: mergeProfileArray(baseProfile.localStorageKeys, localStorageKeys),
+    sessionStorageKeys: mergeProfileArray(baseProfile.sessionStorageKeys, sessionStorageKeys),
+    authRoutes: mergeProfileArray(baseProfile.authRoutes, authRoutes),
+    customAuthRoutes: mergeProfileArray(baseProfile.customAuthRoutes, customAuthRoutes),
+    authEndpoints: mergeProfileArray(baseProfile.authEndpoints, authEndpoints),
+    loginHosts: mergeProfileArray(baseProfile.loginHosts, loginHosts),
+    devProxyPrefixes: mergeProfileArray(baseProfile.devProxyPrefixes, devProxyPrefixes),
     detectedPorts: mergedPorts,
-    readySelector: existing.readySelector !== undefined ? existing.readySelector : null,
-    ...(existing.notes !== undefined ? { notes: existing.notes } : {}),
-    ...(existing.allowRealWrites !== undefined ? { allowRealWrites: Boolean(existing.allowRealWrites) } : {}),
-    ...(Array.isArray(existing.storageAllowlist) ? { storageAllowlist: [...new Set(existing.storageAllowlist)] } : {}),
-    ...(Array.isArray(existing.headerAllowlist) ? { headerAllowlist: [...new Set(existing.headerAllowlist)] } : {}),
-    ...(hasManualNeedsAuth ? { manualNeedsAuth: existing.manualNeedsAuth } : {})
+    readySelector: baseProfile.readySelector !== undefined ? baseProfile.readySelector : null
   };
 
   ensureDir(PARITY_DIR);
@@ -4614,13 +4673,19 @@ function probeRuntimeAuth(urlStr, authProfile = null, timeoutMs = 3000) {
   });
 }
 
-async function waitForUrl(urlStr, timeoutMs = 45000) {
+async function waitForUrl(urlStr, timeoutMs = 45000, getEarlyFailure = null) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (await isUrlReachable(urlStr, 1500)) return true;
+    const early = getEarlyFailure ? getEarlyFailure() : null;
+    if (early) return { ok: false, failure: early };
+    if (await isUrlReachable(urlStr, 1500)) return { ok: true, failure: null };
+    const afterProbe = getEarlyFailure ? getEarlyFailure() : null;
+    if (afterProbe) return { ok: false, failure: afterProbe };
     await new Promise((r) => setTimeout(r, 500));
+    const afterSleep = getEarlyFailure ? getEarlyFailure() : null;
+    if (afterSleep) return { ok: false, failure: afterSleep };
   }
-  return false;
+  return { ok: false, failure: null };
 }
 
 function detectDevStartCommand(projectDir, preferredPort) {
@@ -4656,26 +4721,40 @@ function parseCommandArgv(cmdStr) {
   return argv;
 }
 
-function resolveSafeSpawnTarget(bin, args = []) {
-  if (process.platform !== 'win32') {
-    return { bin, args };
+function quoteWinCmdArg(tok) {
+  const s = String(tok);
+  if (SHELL_METACHAR_RE.test(s) || s.includes('"')) {
+    throw makeCliError('拒绝在 Windows ComSpec 中传递含 shell 元字符或双引号的参数', 2);
+  }
+  if (s.length === 0 || /[\s\t]/.test(s)) {
+    const escaped = s.replace(/(\\+)$/, '$1$1');
+    return `"${escaped}"`;
+  }
+  return s;
+}
+
+function resolveSafeSpawnTarget(bin, args = [], opts = {}) {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  if (platform !== 'win32') {
+    return { bin, args, windowsVerbatimArguments: false };
   }
   if (
     /^npm(?:\.cmd)?$/i.test(bin) &&
-    process.env.npm_execpath &&
-    /\.(?:m?c?js)$/i.test(process.env.npm_execpath)
+    env.npm_execpath &&
+    /\.(?:m?c?js)$/i.test(env.npm_execpath)
   ) {
-    return { bin: process.execPath, args: [process.env.npm_execpath, ...args] };
+    return { bin: process.execPath, args: [env.npm_execpath, ...args], windowsVerbatimArguments: false };
   }
   if (/\.(?:cmd|bat)$|^(?:npm|npx|yarn|pnpm)$/i.test(bin)) {
-    for (const tok of [bin, ...args]) {
-      if (SHELL_METACHAR_RE.test(String(tok))) {
-        throw makeCliError('拒绝在 Windows ComSpec 中传递含 shell 元字符的参数', 2);
-      }
-    }
-    return { bin: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', bin, ...args] };
+    const innerCmd = [bin, ...args].map(quoteWinCmdArg).join(' ');
+    return {
+      bin: env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', `"${innerCmd}"`],
+      windowsVerbatimArguments: true
+    };
   }
-  return { bin, args };
+  return { bin, args, windowsVerbatimArguments: false };
 }
 
 function spawnDetachedServer(cmdStr, cwd, port) {
@@ -4687,18 +4766,47 @@ function spawnDetachedServer(cmdStr, cwd, port) {
     logLines.push(...lines);
     if (logLines.length > 20) logLines.splice(0, logLines.length - 20);
   };
+  let spawnError = null;
+  let exited = false;
+  let exitCode = null;
+  let exitSignal = null;
   const child = spawn(target.bin, target.args, {
     cwd,
     shell: false,
     detached: true,
+    ...(target.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, PORT: String(port), BROWSER: 'none' }
   });
+  child.on('error', (err) => {
+    spawnError = err;
+    pushLog(`spawn error (${err.code || 'ERROR'}): ${err.message}`);
+  });
+  child.on('exit', (code, signal) => {
+    exited = true;
+    exitCode = code;
+    exitSignal = signal;
+  });
   child.stdout?.on('data', pushLog);
   child.stderr?.on('data', pushLog);
+  const getFailure = () => {
+    if (spawnError) {
+      return {
+        code: 'SERVER_SPAWN_ERROR',
+        message: `进程启动失败 (${spawnError.code || 'ERROR'}): ${spawnError.message}`
+      };
+    }
+    if (exited) {
+      return {
+        code: 'SERVER_EXITED_EARLY',
+        message: `进程在端口就绪前提前退出 (code=${exitCode}, signal=${exitSignal || 'none'})`
+      };
+    }
+    return null;
+  };
   let killed = false;
   const kill = async () => {
-    if (killed || !child.pid) return;
+    if (killed || !child.pid || spawnError || exited) return;
     killed = true;
     if (process.platform === 'win32') {
       try {
@@ -4716,7 +4824,7 @@ function spawnDetachedServer(cmdStr, cwd, port) {
       process.kill(-child.pid, 'SIGKILL');
     } catch {}
   };
-  return { child, getLogs: () => redactSensitiveText(logLines.slice(-15).join('\n')), kill };
+  return { child, getFailure, getLogs: () => redactSensitiveText(logLines.slice(-15).join('\n')), kill };
 }
 
 function buildAuthCaptureScript(channel, oldUrl, newUrl = '') {
@@ -4847,25 +4955,37 @@ if (!fs.existsSync(configPath)) {
 
 const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
 
+function quoteWinCmdArg(tok) {
+  const s = String(tok);
+  if (SHELL_METACHAR_RE.test(s) || s.includes('"')) {
+    console.error('❌ 拒绝在 Windows ComSpec 中传递含 shell 元字符或双引号的参数');
+    process.exit(2);
+  }
+  if (s.length === 0 || /[\\s\\t]/.test(s)) {
+    const escaped = s.replace(/(\\\\+)$/, '$1$1');
+    return \`"\${escaped}"\`;
+  }
+  return s;
+}
+
 function resolveSpawn(bin, args) {
-  if (process.platform !== 'win32') return { bin, args };
+  if (process.platform !== 'win32') return { bin, args, windowsVerbatimArguments: false };
   if (
     /^npm(?:\\.cmd)?$/i.test(bin) &&
     process.env.npm_execpath &&
     /\\.(?:m?c?js)$/i.test(process.env.npm_execpath)
   ) {
-    return { bin: process.execPath, args: [process.env.npm_execpath, ...args] };
+    return { bin: process.execPath, args: [process.env.npm_execpath, ...args], windowsVerbatimArguments: false };
   }
   if (/\\.(?:cmd|bat)$|^(?:npm|npx|yarn|pnpm)$/i.test(bin)) {
-    for (const tok of [bin, ...args]) {
-      if (SHELL_METACHAR_RE.test(String(tok))) {
-        console.error('❌ 拒绝在 Windows ComSpec 中传递含 shell 元字符的参数');
-        process.exit(2);
-      }
-    }
-    return { bin: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', bin, ...args] };
+    const innerCmd = [bin, ...args].map(quoteWinCmdArg).join(' ');
+    return {
+      bin: process.env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', \`"\${innerCmd}"\`],
+      windowsVerbatimArguments: true
+    };
   }
-  return { bin, args };
+  return { bin, args, windowsVerbatimArguments: false };
 }
 
 function runPlaywright(pwArgs, extraEnv = {}) {
@@ -4881,7 +5001,12 @@ function runPlaywright(pwArgs, extraEnv = {}) {
     }
   }
   const target = resolveSpawn('npx', ['playwright', ...pwArgs]);
-  const res = spawnSync(target.bin, target.args, { stdio: 'inherit', shell: false, env });
+  const res = spawnSync(target.bin, target.args, {
+    stdio: 'inherit',
+    shell: false,
+    ...(target.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+    env
+  });
   process.exit(res.status ?? 1);
 }
 
@@ -4905,6 +5030,7 @@ switch (action) {
     const res = spawnSync(target.bin, target.args, {
       stdio: 'inherit',
       shell: false,
+      ...(target.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       env: { ...process.env, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' }
     });
     process.exit(res.status ?? 1);
@@ -5029,26 +5155,39 @@ function cmdE2eInit(flags = {}) {
 
   ensureDir(targetDir);
   ensureDir(path.join(targetDir, '.parity'));
-  writeJson(path.join(targetDir, '.parity/auth-profile.json'), authProfile);
-  writeJson(path.join(targetDir, '.parity/e2e-config.json'), {
-    oldUrl,
-    newUrl,
-    channel,
-    apiRegex: derivedApiRegex
-  });
 
   const created = [];
   const skipped = [];
 
-  const writeIfAllowed = (fileName, content) => {
+  const writeIfAllowed = (fileName, content, allowOverwrite = false) => {
     const dest = path.join(targetDir, fileName);
-    if (fs.existsSync(dest) && !force) {
+    if (fs.existsSync(dest) && !force && !allowOverwrite) {
       skipped.push(fileName);
       return;
     }
+    ensureDir(path.dirname(dest));
     fs.writeFileSync(dest, content, 'utf8');
     created.push(fileName);
   };
+
+  writeIfAllowed(
+    '.parity/auth-profile.json',
+    JSON.stringify(authProfile, null, 2) + '\n',
+    Boolean(flags['refresh-auth-profile'])
+  );
+  writeIfAllowed(
+    '.parity/e2e-config.json',
+    JSON.stringify(
+      {
+        oldUrl,
+        newUrl,
+        channel,
+        apiRegex: derivedApiRegex
+      },
+      null,
+      2
+    ) + '\n'
+  );
 
   const pkgContent =
     JSON.stringify(
@@ -5220,17 +5359,33 @@ function validateGoldenManifest(targetDir, currentLegacyHead, allowStaleGolden) 
       error: `金标准清单 schemaVersion 无效（期望 2，实际 ${manifest?.schemaVersion}），请重录 --mode record`
     };
   }
-  const caseCount = manifest.cases && typeof manifest.cases === 'object' ? Object.keys(manifest.cases).length : 0;
-  if (caseCount < 1) {
+  const caseEntries = manifest.cases && typeof manifest.cases === 'object' ? Object.entries(manifest.cases) : [];
+  if (caseEntries.length < 1) {
     return { ok: false, error: '金标准清单至少需要 1 条已录制用例，请先运行 parity.mjs e2e-run --mode record' };
   }
-  if (currentLegacyHead && manifest.legacyHead && manifest.legacyHead !== currentLegacyHead) {
-    const msg = `金标准已过期（manifest.legacyHead=${manifest.legacyHead.slice(0, 7)} != 当前 legacy HEAD=${currentLegacyHead.slice(0, 7)}）`;
-    if (!allowStaleGolden) {
-      return { ok: false, error: `${msg}；请重录 --mode record 或显式传 --allow-stale-golden` };
+  if (currentLegacyHead) {
+    const issues = [];
+    if (!manifest.legacyHead) {
+      issues.push('manifest.legacyHead 缺失或为 null');
+    } else if (manifest.legacyHead !== currentLegacyHead) {
+      issues.push(`manifest.legacyHead=${String(manifest.legacyHead).slice(0, 7)} != 当前 legacy HEAD=${currentLegacyHead.slice(0, 7)}`);
     }
-    console.warn(`⚠️ ${msg}，已通过 --allow-stale-golden 继续校验。`);
-    return { ok: true, warning: msg };
+    for (const [caseName, entry] of caseEntries) {
+      const caseHead = entry && typeof entry === 'object' ? entry.legacyHead : null;
+      if (!caseHead) {
+        issues.push(`用例 ${caseName} 缺少 legacyHead`);
+      } else if (caseHead !== currentLegacyHead) {
+        issues.push(`用例 ${caseName} legacyHead=${String(caseHead).slice(0, 7)} != ${currentLegacyHead.slice(0, 7)}`);
+      }
+    }
+    if (issues.length > 0) {
+      const msg = `金标准已过期或缺少基线 SHA（${issues.join('; ')}）`;
+      if (!allowStaleGolden) {
+        return { ok: false, error: `${msg}；请重录 --mode record 或显式传 --allow-stale-golden` };
+      }
+      console.warn(`⚠️ ${msg}，已通过 --allow-stale-golden 继续校验。`);
+      return { ok: true, warning: msg };
+    }
   }
   return { ok: true, warning: null };
 }
@@ -5319,6 +5474,7 @@ async function cmdE2eRun(flags = {}) {
     const installRes = spawnSync(installTarget.bin, installTarget.args, {
       cwd: targetDir,
       shell: false,
+      ...(installTarget.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       stdio: 'inherit',
       env: { ...process.env, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' }
     });
@@ -5347,6 +5503,7 @@ async function cmdE2eRun(flags = {}) {
         cwd: targetDir,
         env,
         shell: false,
+        ...(target.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
         encoding: 'utf8',
         stdio
       });
@@ -5356,6 +5513,7 @@ async function cmdE2eRun(flags = {}) {
       cwd: targetDir,
       env,
       shell: false,
+      ...(target.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       encoding: 'utf8',
       stdio
     });
@@ -5452,15 +5610,18 @@ async function cmdE2eRun(flags = {}) {
     log(`🚀 正在自动启动 ${label}: ${cmdStr} (${urlStr})`);
     const srv = spawnDetachedServer(cmdStr, projectDir, port);
     spawnedServers.push(srv);
-    const ok = await waitForUrl(urlStr, 45000);
-    if (!ok) {
+    const waitRes = await waitForUrl(urlStr, 45000, () => srv.getFailure());
+    if (!waitRes.ok) {
       await srv.kill();
       const idx = spawnedServers.indexOf(srv);
       if (idx !== -1) spawnedServers.splice(idx, 1);
+      const errCode = waitRes.failure?.code || 'SERVER_TIMEOUT';
+      const detail = waitRes.failure ? waitRes.failure.message : `启动超时 (${urlStr})`;
+      const logs = srv.getLogs();
       throw makeE2eError(
-        'SERVER_TIMEOUT',
+        errCode,
         'SERVER_FAILED',
-        `${label} 启动超时 (${urlStr})。\n最近输出:\n${srv.getLogs()}\n提示：若老分支需要特定旧版 Node 环境，请手动启动 ${label} 至 ${urlStr} 后加 --reuse-running 重试。`,
+        `${label} ${detail}。\n最近输出:\n${logs || '(无输出)'}\n提示：若老分支需要特定旧版 Node 环境，请手动启动 ${label} 至 ${urlStr} 后加 --reuse-running 重试。`,
         4,
         'E2E_SERVER_FAILED'
       );
@@ -5500,6 +5661,7 @@ async function cmdE2eRun(flags = {}) {
     PW_CHANNEL: channel,
     ...(flags.headed ? { PARITY_HEADED: '1' } : {}),
     ...(allowRealWrites ? { PARITY_ALLOW_REAL_WRITES: '1' } : {}),
+    ...(allowStaleGolden ? { PARITY_ALLOW_STALE_GOLDEN: '1' } : {}),
     ...(currentLegacyHead ? { PARITY_LEGACY_HEAD: currentLegacyHead } : {}),
     ...(process.env.PARITY_BROWSER_PATH ? { PARITY_BROWSER_PATH: process.env.PARITY_BROWSER_PATH } : {}),
     ...(process.env.PARITY_API_MATCH || process.env.PARITY_API_GLOB || process.env.PARITY_API_REGEX

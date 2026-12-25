@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { REPO_ROOT, initTempGitRepo, resolveTypeScriptPath, runCli } from './helpers/test-env.mjs';
+import { REPO_ROOT, initTempGitRepo, resolveTypeScript, resolveTypeScriptPath, runCli } from './helpers/test-env.mjs';
 
 function runCliAsync(scriptRel, args = [], opts = {}) {
   const scriptAbs = path.isAbsolute(scriptRel) ? scriptRel : path.join(REPO_ROOT, scriptRel);
@@ -746,4 +746,408 @@ test('preflight-e2e-fix.md exists and covers oracle, allowed-diffs, tests, commi
     assert.ok(text.includes(token), `preflight-e2e-fix.md missing ${token}`);
   }
   assert.ok(!text.includes('--passWithNoTests'), 'preflight-e2e-fix.md must not include literal --passWithNoTests');
+});
+
+function getUnusedPort() {
+  return new Promise((resolve, reject) => {
+    const s = http.createServer();
+    s.on('error', reject);
+    s.listen(0, '127.0.0.1', () => {
+      const addr = s.address();
+      s.close(() => resolve(addr.port));
+    });
+  });
+}
+
+function loadSpecRedactionHelpers() {
+  const ts = resolveTypeScript();
+  const spec = fs.readFileSync(SPEC_PATH, 'utf8');
+  const keyReMatch = spec.match(/const SENSITIVE_KEY_RE =[\s\S]*?;/);
+  const startIdx = spec.indexOf('function isSensitiveKey(');
+  const endIdx = spec.indexOf('function createApiMatcher(');
+  assert.ok(keyReMatch && startIdx !== -1 && endIdx > startIdx, 'Could not locate redaction helpers in parity-e2e.spec.ts');
+  const snippet = `${keyReMatch[0]}\n${spec.slice(startIdx, endIdx)}\nmodule.exports = { redactSensitiveText, redactFormUrlEncoded, redactHarFileOnDisk };`;
+  const transpiled = ts.transpileModule(snippet, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+  }).outputText;
+  const mod = { exports: {} };
+  new Function('module', 'exports', 'fs', transpiled)(mod, mod.exports, fs);
+  return mod.exports;
+}
+
+function loadParityHelperExports(names) {
+  const ts = resolveTypeScript();
+  const src = fs.readFileSync(PARITY_MJS_PATH, 'utf8');
+  const sf = ts.createSourceFile(PARITY_MJS_PATH, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const wanted = new Set(names.map((n) => (typeof n === 'string' ? n : n.name)));
+  const parts = [];
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name && wanted.has(stmt.name.text)) {
+      parts.push(src.slice(stmt.getStart(sf), stmt.getEnd()));
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && wanted.has(decl.name.text)) {
+          parts.push(src.slice(stmt.getStart(sf), stmt.getEnd()));
+        }
+      }
+    }
+  }
+  const exportNames = [...wanted].join(', ');
+  assert.equal(parts.length, wanted.size, `Missing helpers in parity.mjs; requested=${exportNames}, found=${parts.length}`);
+  return new Function(`${parts.join('\n')}\nreturn { ${exportNames} };`)();
+}
+
+test('BLOCKER #1: e2e-run handles ENOENT on nonexistent --old-cmd without unhandled error and exits 4 quickly', async () => {
+  const { repo, cleanup } = createRepoWithLegacy();
+  const e2eDir = makeTempDir();
+  const unusedPort = await getUnusedPort();
+  try {
+    seedFakePlaywright(e2eDir, 'process.exit(0);\n');
+    const t0 = Date.now();
+    const res = await runCliAsync(
+      PARITY_SCRIPT,
+      [
+        'e2e-run',
+        '--dir',
+        e2eDir,
+        '--mode',
+        'record',
+        '--old-url',
+        `http://127.0.0.1:${unusedPort}`,
+        '--old-cmd',
+        'definitely-nonexistent-fmk-bin-xyz',
+        '--no-install'
+      ],
+      { cwd: repo.dir }
+    );
+    const elapsedMs = Date.now() - t0;
+    assert.equal(res.status, 4, `Expected exit 4 SERVER_FAILED, got ${res.status}\nstderr=${res.stderr}\nstdout=${res.stdout}`);
+    assert.ok(elapsedMs < 10000, `Expected immediate abort (<10s), took ${elapsedMs}ms`);
+    assert.doesNotMatch(res.stderr, /Unhandled ['"]error['"] event|node:events/);
+    const report = fs.readFileSync(path.join(repo.dir, '.parity/e2e-report.md'), 'utf8');
+    assert.match(report, /SERVER_FAILED/);
+    assert.match(report, /ENOENT|SERVER_SPAWN_ERROR/);
+    const hist = readHistory(repo.dir);
+    assert.ok(hist.some((h) => h.action === 'E2E_SERVER_FAILED'));
+  } finally {
+    cleanup();
+    fs.rmSync(e2eDir, { recursive: true, force: true });
+  }
+});
+
+test('FIX #2: Windows .cmd/.bat spawn uses quoted verbatim command string with windowsVerbatimArguments and rejects metacharacters', () => {
+  const { quoteWinCmdArg, resolveSafeSpawnTarget } = loadParityHelperExports([
+    { name: 'SHELL_METACHAR_RE', isConst: true },
+    'makeCliError',
+    'quoteWinCmdArg',
+    'resolveSafeSpawnTarget'
+  ]);
+  const winEnv = { ComSpec: 'C:\\Windows\\System32\\cmd.exe', npm_execpath: 'C:\\nodejs\\npm-cli.js' };
+
+  // npm.cmd prefers process.execPath + npm_execpath
+  const npmTarget = resolveSafeSpawnTarget('npm.cmd', ['install'], { platform: 'win32', env: winEnv });
+  assert.equal(npmTarget.bin, process.execPath);
+  assert.deepEqual(npmTarget.args, ['C:\\nodejs\\npm-cli.js', 'install']);
+  assert.equal(npmTarget.windowsVerbatimArguments, false);
+
+  // Generic .cmd wrapper quotes spaces and sets windowsVerbatimArguments: true
+  const cmdTarget = resolveSafeSpawnTarget('C:\\Program Files\\tool.cmd', ['--port', '3000', '--dir', 'my app'], {
+    platform: 'win32',
+    env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' }
+  });
+  assert.equal(cmdTarget.bin, 'C:\\Windows\\System32\\cmd.exe');
+  assert.equal(cmdTarget.windowsVerbatimArguments, true);
+  assert.deepEqual(cmdTarget.args, ['/d', '/s', '/c', '""C:\\Program Files\\tool.cmd" --port 3000 --dir "my app""']);
+
+  // Direct .exe binary skips cmd.exe and verbatim mode
+  const exeTarget = resolveSafeSpawnTarget('C:\\Program Files\\node.exe', ['server.js'], {
+    platform: 'win32',
+    env: winEnv
+  });
+  assert.equal(exeTarget.bin, 'C:\\Program Files\\node.exe');
+  assert.equal(exeTarget.windowsVerbatimArguments, false);
+
+  // Reject metacharacters and embedded double quotes
+  for (const bad of ['a;b', 'a&b', '%COMSPEC%', 'a"b']) {
+    assert.throws(
+      () => quoteWinCmdArg(bad),
+      (err) => err instanceof Error && err.exitCode === 2,
+      `Expected exitCode 2 rejecting ${bad}`
+    );
+  }
+
+  // Generated run-e2e.mjs mirrors quoteWinCmdArg and windowsVerbatimArguments: true
+  const repo = initTempGitRepo({
+    'src/index.ts': 'export const ok = true;\n',
+    '.parity/config.json': { legacyRoot: '../missing', newRoot: 'src' }
+  });
+  const e2eDir = makeTempDir();
+  try {
+    const res = runCli(PARITY_SCRIPT, ['e2e-init', '--dir', e2eDir], { cwd: repo.dir });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    const runE2eSrc = fs.readFileSync(path.join(e2eDir, 'run-e2e.mjs'), 'utf8');
+    assert.match(runE2eSrc, /quoteWinCmdArg/);
+    assert.match(runE2eSrc, /windowsVerbatimArguments:\s*true/);
+  } finally {
+    repo.cleanup();
+    fs.rmSync(e2eDir, { recursive: true, force: true });
+  }
+});
+
+test('FIX #3: URL-encoded form, multipart/form-data, and corrupt HAR fail-closed redaction', () => {
+  const { redactSensitiveText, redactFormUrlEncoded, redactHarFileOnDisk } = loadSpecRedactionHelpers();
+  const parityHelpers = loadParityHelperExports([
+    'redactMultipartText',
+    'redactSensitiveText'
+  ]);
+
+  // URL-encoded form bodies preserve non-sensitive params
+  const urlEnc1 = redactFormUrlEncoded('password=credential&next=/');
+  assert.equal(urlEnc1, 'password=[REDACTED]&next=/');
+  assert.equal(parityHelpers.redactSensitiveText('password=credential&next=/'), 'password=[REDACTED]&next=/');
+
+  const urlEnc2 = redactFormUrlEncoded('user=alice&user_password=p%40ss&csrf_token=tok9&next=/home');
+  assert.equal(urlEnc2, 'user=alice&user_password=[REDACTED]&csrf_token=[REDACTED]&next=/home');
+
+  // Multipart form-data redacts sensitive fields and preserves non-sensitive ones
+  const mpRaw =
+    '--b\r\nContent-Disposition: form-data; name="username"\r\n\r\nalice\r\n' +
+    '--b\r\nContent-Disposition: form-data; name="password"\r\n\r\nmp-secret-999\r\n--b--';
+  const mpSpec = redactSensitiveText(mpRaw);
+  assert.ok(!mpSpec.includes('mp-secret-999'), `Spec leaked multipart secret: ${mpSpec}`);
+  assert.ok(mpSpec.includes('alice'));
+  assert.ok(mpSpec.includes('[REDACTED]'));
+  const mpParity = parityHelpers.redactSensitiveText(mpRaw);
+  assert.ok(!mpParity.includes('mp-secret-999'), `parity.mjs leaked multipart secret: ${mpParity}`);
+  assert.ok(mpParity.includes('alice'));
+  assert.ok(mpParity.includes('[REDACTED]'));
+
+  // Valid HAR with URL-encoded and multipart postData
+  const harDir = makeTempDir('fmk-pkgd-har-');
+  try {
+    const validHarPath = path.join(harDir, 'valid.har');
+    fs.writeFileSync(
+      validHarPath,
+      JSON.stringify({
+        log: {
+          entries: [
+            {
+              request: {
+                url: 'http://127.0.0.1:3000/api/login',
+                postData: { mimeType: 'application/x-www-form-urlencoded', text: 'password=credential&next=/' }
+              }
+            },
+            {
+              request: {
+                url: 'http://127.0.0.1:3000/api/upload',
+                postData: { mimeType: 'multipart/form-data; boundary=b', text: mpRaw }
+              }
+            }
+          ]
+        }
+      }),
+      'utf8'
+    );
+    redactHarFileOnDisk(validHarPath);
+    const cleaned = fs.readFileSync(validHarPath, 'utf8');
+    assert.ok(!cleaned.includes('credential'));
+    assert.ok(!cleaned.includes('mp-secret-999'));
+    assert.ok(cleaned.includes('next=/'));
+    assert.ok(cleaned.includes('alice'));
+
+    // Corrupt HAR MUST fail closed: delete file and throw PARITY_HAR_REDACTION_FAILED
+    const badHarPath = path.join(harDir, 'corrupt.har');
+    fs.writeFileSync(badHarPath, '{not-json password=raw-leak', 'utf8');
+    assert.throws(
+      () => redactHarFileOnDisk(badHarPath),
+      (err) => err instanceof Error && /PARITY_HAR_REDACTION_FAILED/.test(err.message)
+    );
+    assert.equal(fs.existsSync(badHarPath), false, 'Corrupt unredacted HAR must be deleted fail-closed');
+  } finally {
+    fs.rmSync(harDir, { recursive: true, force: true });
+  }
+});
+
+test('FIX #4: detectProjectAuthProfile deep-clones existing profile preserving unknown keys, nested objects, and non-string items', () => {
+  const repo = initTempGitRepo({
+    'src/api.ts': "export const run = () => fetch('/api/orders');\n",
+    '.parity/config.json': { legacyRoot: '../missing-legacy', newRoot: 'src' },
+    '.parity/e2e-auth-profile.json': {
+      mechanisms: ['oauth-sso'],
+      customAuthRoutes: ['/my-auth', { pattern: '/rx-auth', exact: true }],
+      customTeamTag: 'checkout-v2',
+      customSso: { tenant: 'acme', retryPolicy: { max: 3, codes: [401, 403] } },
+      detectedPorts: { oldPort: 4100, newPort: 4200, customPort: 9000 }
+    }
+  });
+  const e2eDir = makeTempDir();
+  try {
+    const res1 = runCli(PARITY_SCRIPT, ['e2e-init', '--dir', e2eDir], { cwd: repo.dir });
+    assert.equal(res1.status, 0, res1.stderr + res1.stdout);
+    const p1 = readJson(path.join(repo.dir, '.parity/e2e-auth-profile.json'));
+    assert.equal(p1.customTeamTag, 'checkout-v2');
+    assert.deepEqual(p1.customSso, { tenant: 'acme', retryPolicy: { max: 3, codes: [401, 403] } });
+    assert.deepEqual(p1.customAuthRoutes, ['/my-auth', { pattern: '/rx-auth', exact: true }]);
+    assert.deepEqual(p1.detectedPorts, { oldPort: 4100, newPort: 4200, customPort: 9000 });
+
+    const res2 = runCli(PARITY_SCRIPT, ['e2e-init', '--dir', e2eDir, '--refresh-auth-profile'], { cwd: repo.dir });
+    assert.equal(res2.status, 0, res2.stderr + res2.stdout);
+    const p2 = readJson(path.join(repo.dir, '.parity/e2e-auth-profile.json'));
+    assert.equal(p2.customTeamTag, undefined);
+    assert.equal(p2.customSso, undefined);
+  } finally {
+    repo.cleanup();
+    fs.rmSync(e2eDir, { recursive: true, force: true });
+  }
+});
+
+test('FIX #5: golden freshness gate rejects null manifest.legacyHead and stale/null per-case legacyHead', async () => {
+  const { repo, legacyHead, cleanup } = createRepoWithLegacy();
+  const e2eDir = makeTempDir();
+  const srv200 = await startMockServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('ok');
+  });
+  try {
+    seedFakePlaywright(e2eDir, 'process.exit(0);\n');
+
+    // manifest.legacyHead === null
+    writeFile(e2eDir, '.parity/golden/manifest.json', {
+      schemaVersion: 2,
+      legacyHead: null,
+      cases: { 'case-a': { recordedAt: new Date().toISOString(), legacyHead } }
+    });
+    const nullManifestReject = await runCliAsync(
+      PARITY_SCRIPT,
+      ['e2e-run', '--dir', e2eDir, '--mode', 'verify', '--new-url', srv200.url, '--no-install', '--reuse-running'],
+      { cwd: repo.dir }
+    );
+    assert.equal(nullManifestReject.status, 3, `Expected exit 3 for null manifest.legacyHead, got ${nullManifestReject.status}`);
+
+    const nullManifestAllow = await runCliAsync(
+      PARITY_SCRIPT,
+      ['e2e-run', '--dir', e2eDir, '--mode', 'verify', '--new-url', srv200.url, '--no-install', '--reuse-running', '--allow-stale-golden'],
+      { cwd: repo.dir }
+    );
+    assert.equal(nullManifestAllow.status, 0, nullManifestAllow.stderr + nullManifestAllow.stdout);
+
+    // Per-case stale legacyHead
+    writeFile(e2eDir, '.parity/golden/manifest.json', {
+      schemaVersion: 2,
+      legacyHead,
+      cases: {
+        'case-a': { recordedAt: new Date().toISOString(), legacyHead },
+        'case-b': { recordedAt: new Date().toISOString(), legacyHead: '1111111111111111111111111111111111111111' }
+      }
+    });
+    const staleCaseReject = await runCliAsync(
+      PARITY_SCRIPT,
+      ['e2e-run', '--dir', e2eDir, '--mode', 'verify', '--new-url', srv200.url, '--no-install', '--reuse-running'],
+      { cwd: repo.dir }
+    );
+    assert.equal(staleCaseReject.status, 3, `Expected exit 3 for stale per-case legacyHead, got ${staleCaseReject.status}`);
+
+    const staleCaseAllow = await runCliAsync(
+      PARITY_SCRIPT,
+      ['e2e-run', '--dir', e2eDir, '--mode', 'verify', '--new-url', srv200.url, '--no-install', '--reuse-running', '--allow-stale-golden'],
+      { cwd: repo.dir }
+    );
+    assert.equal(staleCaseAllow.status, 0, staleCaseAllow.stderr + staleCaseAllow.stdout);
+
+    // Per-case null legacyHead
+    writeFile(e2eDir, '.parity/golden/manifest.json', {
+      schemaVersion: 2,
+      legacyHead,
+      cases: { 'case-a': { recordedAt: new Date().toISOString(), legacyHead: null } }
+    });
+    const nullCaseReject = await runCliAsync(
+      PARITY_SCRIPT,
+      ['e2e-run', '--dir', e2eDir, '--mode', 'verify', '--new-url', srv200.url, '--no-install', '--reuse-running'],
+      { cwd: repo.dir }
+    );
+    assert.equal(nullCaseReject.status, 3, `Expected exit 3 for null per-case legacyHead, got ${nullCaseReject.status}`);
+
+    // Spec enforces freshness and supports PARITY_ALLOW_STALE_GOLDEN
+    const spec = fs.readFileSync(SPEC_PATH, 'utf8');
+    assert.match(spec, /PARITY_ALLOW_STALE_GOLDEN/);
+    assert.match(spec, /manifest\.legacyHead/);
+    assert.match(spec, /golden\.legacyHead/);
+  } finally {
+    await srv200.close();
+    cleanup();
+    fs.rmSync(e2eDir, { recursive: true, force: true });
+  }
+});
+
+test('FIX #6: e2e-init without --force skips existing valid parity package.json, e2e-config.json, and auth-profile.json', () => {
+  const repo = initTempGitRepo({
+    'src/index.ts': 'export const ok = true;\n',
+    '.parity/config.json': { legacyRoot: '../missing-legacy', newRoot: 'src' }
+  });
+  const e2eDir = makeTempDir();
+  try {
+    const r1 = runCli(PARITY_SCRIPT, ['e2e-init', '--dir', e2eDir], { cwd: repo.dir });
+    assert.equal(r1.status, 0, r1.stderr + r1.stdout);
+
+    const pkgPath = path.join(e2eDir, 'package.json');
+    const cfgPath = path.join(e2eDir, '.parity/e2e-config.json');
+    const authPath = path.join(e2eDir, '.parity/auth-profile.json');
+
+    const pkg = readJson(pkgPath);
+    pkg.scripts['custom:smoke'] = 'node run-e2e.mjs verify';
+    fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
+
+    const cfg = readJson(cfgPath);
+    cfg.customNote = 'keep-me';
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+
+    const auth = readJson(authPath);
+    auth.manualLocal = true;
+    fs.writeFileSync(authPath, JSON.stringify(auth, null, 2) + '\n', 'utf8');
+
+    // Without --force: preserves all 3 customized files
+    const r2 = runCli(PARITY_SCRIPT, ['e2e-init', '--dir', e2eDir], { cwd: repo.dir });
+    assert.equal(r2.status, 0, r2.stderr + r2.stdout);
+    assert.equal(readJson(pkgPath).scripts['custom:smoke'], 'node run-e2e.mjs verify');
+    assert.equal(readJson(cfgPath).customNote, 'keep-me');
+    assert.equal(readJson(authPath).manualLocal, true);
+    assert.match(r2.stdout, /package\.json/);
+    assert.match(r2.stdout, /\.parity\/e2e-config\.json/);
+    assert.match(r2.stdout, /\.parity\/auth-profile\.json/);
+
+    // With --force: overwrites cleanly
+    const r3 = runCli(PARITY_SCRIPT, ['e2e-init', '--dir', e2eDir, '--force'], { cwd: repo.dir });
+    assert.equal(r3.status, 0, r3.stderr + r3.stdout);
+    assert.equal(readJson(pkgPath).scripts['custom:smoke'], undefined);
+    assert.equal(readJson(cfgPath).customNote, undefined);
+    assert.equal(readJson(authPath).manualLocal, undefined);
+  } finally {
+    repo.cleanup();
+    fs.rmSync(e2eDir, { recursive: true, force: true });
+  }
+});
+
+test('FIX #7: e2e-init rejects symlinked parent dir pointing into repo even when leaf does not exist', () => {
+  const repo = initTempGitRepo({
+    'src/index.ts': 'export const ok = true;\n',
+    '.parity/config.json': { legacyRoot: '../missing-legacy', newRoot: 'src' }
+  });
+  const symHost = makeTempDir('fmk-pkgd-sym-');
+  try {
+    const linkIntoSrc = path.join(symHost, 'link-into-src');
+    const linkToRoot = path.join(symHost, 'link-to-root');
+    fs.symlinkSync(path.join(repo.dir, 'src'), linkIntoSrc, 'dir');
+    fs.symlinkSync(repo.dir, linkToRoot, 'dir');
+
+    const newLeaf = path.join(linkIntoSrc, 'new-leaf');
+    const r1 = runCli(PARITY_SCRIPT, ['e2e-init', '--dir', newLeaf], { cwd: repo.dir });
+    assert.equal(r1.status, 2, `Expected exit 2 for symlink parent + missing leaf, got ${r1.status}\n${r1.stderr}`);
+    assert.equal(fs.existsSync(path.join(repo.dir, 'src/new-leaf')), false);
+
+    const r2 = runCli(PARITY_SCRIPT, ['e2e-init', '--dir', linkToRoot, '--allow-inside-repo'], { cwd: repo.dir });
+    assert.equal(r2.status, 2, `Expected exit 2 for symlink pointing to repo root, got ${r2.status}\n${r2.stderr}`);
+  } finally {
+    repo.cleanup();
+    fs.rmSync(symHost, { recursive: true, force: true });
+  }
 });
