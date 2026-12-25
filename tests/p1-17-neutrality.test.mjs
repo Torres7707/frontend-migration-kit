@@ -49,10 +49,11 @@ test('parity.mjs e2e-init detects configured authRoutePatterns and does not hard
     '.parity/config.json': { legacyRoot: '../nonexistent-legacy', newRoot: 'src' },
     '.parity/project-rules.json': { adapted: true, authRoutePatterns: ['/custom-sso-entry'] }
   });
+  const outDirA = fs.mkdtempSync(path.join(path.dirname(caseA.dir), 'fmk-e2e-'));
   try {
     const res = runCli(
       '.github/skills/migrate-core/scripts/parity.mjs',
-      ['e2e-init', '--dir', path.join(caseA.dir, 'tmp-e2e')],
+      ['e2e-init', '--dir', outDirA],
       { cwd: caseA.dir }
     );
     assert.equal(res.status, 0, `e2e-init failed: ${res.stderr}\n${res.stdout}`);
@@ -63,6 +64,7 @@ test('parity.mjs e2e-init detects configured authRoutePatterns and does not hard
     assert.ok(profile.authRoutes.includes('/custom-sso-entry'), `Expected /custom-sso-entry in ${JSON.stringify(profile.authRoutes)}`);
     assert.ok(profile.mechanisms.includes('oauth-sso'), `Expected oauth-sso in ${JSON.stringify(profile.mechanisms)}`);
   } finally {
+    fs.rmSync(outDirA, { recursive: true, force: true });
     caseA.cleanup();
   }
 
@@ -70,10 +72,11 @@ test('parity.mjs e2e-init detects configured authRoutePatterns and does not hard
     'src/page.ts': "export const jump = () => { window.location.href = '/ssoLogin'; };\n",
     '.parity/config.json': { legacyRoot: '../nonexistent-legacy', newRoot: 'src' }
   });
+  const outDirB = fs.mkdtempSync(path.join(path.dirname(caseB.dir), 'fmk-e2e-'));
   try {
     const res = runCli(
       '.github/skills/migrate-core/scripts/parity.mjs',
-      ['e2e-init', '--dir', path.join(caseB.dir, 'tmp-e2e')],
+      ['e2e-init', '--dir', outDirB],
       { cwd: caseB.dir }
     );
     assert.equal(res.status, 0, `e2e-init failed: ${res.stderr}\n${res.stdout}`);
@@ -84,6 +87,7 @@ test('parity.mjs e2e-init detects configured authRoutePatterns and does not hard
     assert.ok(!profile.authRoutes.some((r) => /ssoLogin/i.test(r)), `Unexpected ssoLogin in ${JSON.stringify(profile.authRoutes)}`);
     assert.deepEqual(profile.mechanisms, ['none']);
   } finally {
+    fs.rmSync(outDirB, { recursive: true, force: true });
     caseB.cleanup();
   }
 });
