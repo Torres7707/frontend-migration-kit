@@ -670,3 +670,131 @@ test('migrate.mjs CLI: strict flags, bootstrap-fail breaker, block-module, RETRY
     repo.cleanup();
   }
 });
+
+test('blueprint: executionGuidance uses resolvedStrategy when --strategy auto resolves to parallel-branch', () => {
+  const repo = initTempGitRepo({
+    'exemplar/package.json': { name: 'exemplar-app', dependencies: { lit: '^3.1.0' } },
+    'exemplar/src/components/a.ts': "import { LitElement, html } from 'lit';\nexport class A extends LitElement { render() { return html``; } }\n",
+    'legacy/package.json': { name: 'legacy-app', dependencies: { react: '^18.0.0' } },
+    'legacy/src/utils/base.js': 'export const base = 1;\n'
+  });
+  try {
+    assert.equal(runCli(MIGRATE_CLI, ['probe-exemplar', '--dir', 'exemplar'], { cwd: repo.dir }).status, 0);
+    assert.equal(runCli(MIGRATE_CLI, ['probe-legacy', '--dir', 'legacy'], { cwd: repo.dir }).status, 0);
+    const planRes = runCli(MIGRATE_CLI, ['plan', '--mode', 'strict-parity', '--strategy', 'auto', '--json'], { cwd: repo.dir });
+    assert.equal(planRes.status, 0, planRes.stderr);
+    const bp = JSON.parse(planRes.stdout);
+    assert.equal(bp.strategy, 'parallel-branch');
+    assert.equal(bp.executionGuidance.strategy, 'parallel-branch');
+    assert.ok(!bp.executionGuidance.strategyRule.includes('in-place'), `Unexpected in-place rule: ${bp.executionGuidance.strategyRule}`);
+
+    const bpMd = fs.readFileSync(path.join(repo.dir, '.migrate/migration-blueprint.md'), 'utf8');
+    assert.match(bpMd, /独立新分支\/目录并行构建/);
+    assert.ok(!bpMd.includes('就地渐进式重构（in-place）'), 'Markdown should not contain in-place guidance when resolvedStrategy is parallel-branch');
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('codemod: defers __dirname, __filename, and require.resolve outside literals to requiresAiFiles', () => {
+  const repo = initTempGitRepo({
+    'legacy/src/use-dirname.js': "const path = require('node:path');\nexports.dir = path.join(__dirname, 'sub');\n",
+    'legacy/src/use-filename.js': 'exports.file = __filename;\n',
+    'legacy/src/use-resolve.js': "exports.resolved = require.resolve('./a');\n",
+    'legacy/src/safe-literal.js': "exports.doc = \"__dirname __filename require.resolve('x')\";\n"
+  });
+  try {
+    const res = runModuleCodemod(
+      {
+        codemodEligible: true,
+        wave: 0,
+        oldPaths: [
+          'legacy/src/use-dirname.js',
+          'legacy/src/use-filename.js',
+          'legacy/src/use-resolve.js',
+          'legacy/src/safe-literal.js'
+        ],
+        newPaths: [
+          'src/use-dirname.js',
+          'src/use-filename.js',
+          'src/use-resolve.js',
+          'src/safe-literal.js'
+        ]
+      },
+      { cwd: repo.dir, legacyRoot: 'legacy/src' }
+    );
+    const reasons = new Map(res.requiresAiFiles.map((f) => [f.oldPath, f.reason]));
+    assert.equal(reasons.get('legacy/src/use-dirname.js'), 'unsafe_cjs_pattern');
+    assert.equal(reasons.get('legacy/src/use-filename.js'), 'unsafe_cjs_pattern');
+    assert.equal(reasons.get('legacy/src/use-resolve.js'), 'unsafe_cjs_pattern');
+    assert.equal(fs.existsSync(path.join(repo.dir, 'src/use-dirname.js')), false);
+    assert.equal(fs.existsSync(path.join(repo.dir, 'src/use-filename.js')), false);
+    assert.equal(fs.existsSync(path.join(repo.dir, 'src/use-resolve.js')), false);
+    assert.deepEqual(res.migratedFiles.map((f) => f.to), ['src/safe-literal.js']);
+    const litOut = fs.readFileSync(path.join(repo.dir, 'src/safe-literal.js'), 'utf8');
+    assert.match(litOut, /export const doc = "__dirname __filename require\.resolve\('x'\)";/);
+
+    // Without TS: conservative fallback also defers __dirname / __filename / require.resolve
+    const noTsRes = runModuleCodemod(
+      {
+        codemodEligible: true,
+        wave: 0,
+        oldPaths: ['legacy/src/use-dirname.js', 'legacy/src/use-filename.js', 'legacy/src/use-resolve.js'],
+        newPaths: ['src/nots-dirname.js', 'src/nots-filename.js', 'src/nots-resolve.js']
+      },
+      { cwd: repo.dir, legacyRoot: 'legacy/src', ts: null }
+    );
+    assert.equal(noTsRes.migratedFiles.length, 0);
+    assert.equal(noTsRes.requiresAiFiles.length, 3);
+    assert.ok(noTsRes.requiresAiFiles.every((f) => f.reason === 'ts_unavailable_for_safe_codemod'));
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('dep-graph & codemod: treat lit-element, lit-html, react-dom, next, and nuxt imports as non-pure framework code', () => {
+  const repo = initTempGitRepo({
+    'src/utils/u-lit-el.js': "import { LitElement } from 'lit-element';\nexport const x = LitElement;\n",
+    'src/utils/u-lit-html.js': "import { render } from 'lit-html';\nexport const x = render;\n",
+    'src/utils/u-react-dom.js': "import { createRoot } from 'react-dom/client';\nexport const x = createRoot;\n",
+    'src/utils/u-next.js': "import { useRouter } from 'next/router';\nexport const x = useRouter;\n",
+    'src/utils/u-nuxt.js': "import { useNuxtApp } from 'nuxt/app';\nexport const x = useNuxtApp;\n"
+  });
+  try {
+    const dag = buildDependencyGraph(repo.dir, 'src');
+    for (const modName of ['utils-u-lit-el', 'utils-u-lit-html', 'utils-u-react-dom', 'utils-u-next', 'utils-u-nuxt']) {
+      assert.equal(
+        dag.moduleGraph[modName]?.codemodEligible,
+        false,
+        `Expected ${modName} codemodEligible === false`
+      );
+    }
+
+    const oldPaths = [
+      'src/utils/u-lit-el.js',
+      'src/utils/u-lit-html.js',
+      'src/utils/u-react-dom.js',
+      'src/utils/u-next.js',
+      'src/utils/u-nuxt.js'
+    ];
+    const newPaths = [
+      'out/u-lit-el.js',
+      'out/u-lit-html.js',
+      'out/u-react-dom.js',
+      'out/u-next.js',
+      'out/u-nuxt.js'
+    ];
+    const res = runModuleCodemod(
+      { codemodEligible: true, wave: 0, oldPaths, newPaths },
+      { cwd: repo.dir, targetSrcRoot: 'out' }
+    );
+    assert.equal(res.migratedFiles.length, 0);
+    assert.equal(res.requiresAiFiles.length, 5);
+    assert.ok(res.requiresAiFiles.every((f) => f.reason === 'ui_or_framework_syntax'));
+    for (const p of newPaths) {
+      assert.equal(fs.existsSync(path.join(repo.dir, p)), false);
+    }
+  } finally {
+    repo.cleanup();
+  }
+});

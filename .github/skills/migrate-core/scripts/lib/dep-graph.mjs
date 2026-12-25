@@ -501,7 +501,7 @@ export function buildDependencyGraph(projectDir, sourceRoot = 'src', opts = {}) 
 
     const cls = classifyModuleNameAndWave(relFromSrc);
     const hasUiSyntax = ext === '.vue' || ext === '.jsx' || ext === '.tsx' || /\bhtml`|React\.createElement/.test(code);
-    const hasFrameworkImport = specs.some((s) => /^(?:react|vue|vuex|pinia|redux|lit|@open-wc)(?:\/|$)/.test(s));
+    const hasFrameworkImport = specs.some((s) => /^(?:react|react-dom|next|vue|nuxt|vuex|pinia|redux|lit|lit-element|lit-html|@open-wc)(?:\/|$)/.test(s));
 
     fileToMod.set(relFromProject, cls.name);
     if (!modMeta.has(cls.name)) {

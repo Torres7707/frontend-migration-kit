@@ -251,12 +251,17 @@ function transformCjsToEsmAst(code, fileName, ts) {
     return { ok: false, reason: 'unsafe_cjs_pattern' };
   }
 
-  // Reject any unhandled require / module.exports / module[...] / exports references anywhere in the AST
+  // Reject any unhandled require / module.exports / module[...] / exports / __dirname / __filename references anywhere in the AST
   let unsafe = false;
   const checkNode = (node) => {
     if (unsafe) return;
     if (ts.isIdentifier(node) && !handledNodes.has(node) && !isPropertyKeyOrNamePosition(node, ts)) {
-      if (node.text === 'require' || node.text === 'exports') {
+      if (
+        node.text === 'require' ||
+        node.text === 'exports' ||
+        node.text === '__dirname' ||
+        node.text === '__filename'
+      ) {
         unsafe = true;
         return;
       }
@@ -385,7 +390,7 @@ export function runModuleCodemod(
     const code = fs.readFileSync(absOld, 'utf8');
     const isPureLogic =
       !['.vue', '.jsx', '.tsx'].includes(ext) &&
-      !/\bhtml`|React\.createElement|\bfrom\s+['"](?:react|vue|vuex|pinia|redux|lit|@open-wc)/.test(code);
+      !/\bhtml`|React\.createElement|\b(?:from\s+|require\s*\(\s*)['"](?:react|react-dom|next|vue|nuxt|vuex|pinia|redux|lit|lit-element|lit-html|@open-wc)(?:\/[^'"]*)?['"]/.test(code);
 
     if (!isPureLogic) {
       requiresAiFiles.push({ oldPath: oldRel, reason: 'ui_or_framework_syntax' });
@@ -399,7 +404,7 @@ export function runModuleCodemod(
 
     let outputCode = code;
     if (!ts) {
-      if (/\b(?:require\s*\(|module\.exports\b|exports\s*\.)/.test(code)) {
+      if (/\b(?:require\s*\(|require\s*\.\s*resolve\b|module\.exports\b|exports\s*\.|__dirname\b|__filename\b)/.test(code)) {
         requiresAiFiles.push({ oldPath: oldRel, reason: 'ts_unavailable_for_safe_codemod' });
         continue;
       }

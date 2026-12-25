@@ -270,9 +270,9 @@ export function generateBlueprint({ mode = 'strict-parity', strategy = 'auto' } 
       mode === 'spec-guided'
         ? '允许按已确认产品规格演进交互与字段，变更须登记至 .parity/allowed-diffs.md。'
         : '严格 1:1 业务等价（strict-parity）：保留全部老分支、默认值、接口入参与副作用。',
-    strategy,
+    strategy: resolvedStrategy,
     strategyRule:
-      strategy === 'parallel-branch'
+      resolvedStrategy === 'parallel-branch'
         ? '独立新分支/目录并行构建，完成后按波次切换并保持老项目只读。'
         : '就地渐进式重构（in-place），每波次完成后保持可编译与单测全绿。'
   };
