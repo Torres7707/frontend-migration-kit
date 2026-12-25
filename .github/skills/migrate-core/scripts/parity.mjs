@@ -7,24 +7,26 @@
  *   init [--legacy ../legacy-ref/src] [--new src] [--since <rev>] [--round1-fixed]
  *   adopt [--round1-fixed]
  *   verify-map [--strict-new]
- *   status
- *   next [--json]
+ *   status [--apply]
+ *   next [--json] [--dry-run]
+ *   dirty-check [--json]
  *   audit <module>
  *   diagnose <module> --input <json-or-jsonl-file>
  *   verify-diagnosis <module>
+ *   run-tests <module> (--cmd '<command>' | -- <argv...>)
  *   start-fix <module>
  *   mark-fixed <module> [--commit <sha>]
  *   recheck <module>
- *   mark-verified <module> [--ack-new '<reason>']
+ *   mark-verified <module> [--ack-new '<reason>'] [--diff-id <DIFF-xxx>] [--test-receipt <path>]
  *   reopen <module> --reason '<text>'
  *   quarantine <module> --reason '<text>' [--permanent|--auth-blocked]
- *   restore-patch <module>
+ *   restore-patch <module> [--force]
  *   retry <module|--all-blocked> [--exclude a,b]
  *   unblock-plan [--json]
  *   sync-legacy [--from <rev>]
  *   preflight [--module <name>] [--stack react|vue|openwc|all] [--json]
- *   e2e-init [--dir ../parity-e2e] [--channel chrome|msedge] [--old-url http://localhost:3000] [--new-url http://localhost:5173] [--force]
- *   e2e-run [--dir ../parity-e2e] [--channel chrome|msedge] [--old-url http://localhost:3000] [--new-url http://localhost:5173] [--mode all|auth|record|verify] [--auth-required] [--no-install] [--no-autostart] [--old-cmd '<cmd>'] [--new-cmd '<cmd>'] [--headed] [--json]
+ *   e2e-init [--dir ../parity-e2e] [--channel chrome|msedge] [--old-url http://localhost:3000] [--new-url http://localhost:5173] [--allow-inside-repo] [--allow-remote-url] [--refresh-auth-profile] [--force]
+ *   e2e-run [--dir ../parity-e2e] [--channel chrome|msedge] [--old-url http://localhost:3000] [--new-url http://localhost:5173] [--mode all|auth|record|verify] [--auth-required] [--no-install] [--no-autostart] [--reuse-running] [--allow-inside-repo] [--allow-remote-url] [--refresh-auth-profile] [--allow-stale-golden] [--allow-real-writes] [--old-cmd '<cmd>'] [--new-cmd '<cmd>'] [--headed] [--json]
  *   report
  */
 
@@ -32,11 +34,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
-import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { createRequire } from 'node:module';
-import { parseVueSfc, extractVuexEffects, scanVuePreflight } from './lib/vue-sfc.mjs';
+import {
+  SOURCE_EXT_RE,
+  ensureDir,
+  readJson,
+  writeJson,
+  sha1Short,
+  tryGit,
+  execGit,
+  requireGit,
+  toPosixRel,
+  collectAllSourceFiles,
+  loadTypeScript,
+  detectCommitConvention,
+  getDirtyWorkspaceFiles,
+  ensureToolDirGitignore,
+  appendJsonl,
+  readJsonl
+} from './lib/fs-git.mjs';
+import * as vueSfc from './lib/vue-sfc.mjs';
 import { extractOpenWcTemplateDecisions, extractOpenWcEffects, scanOpenWcPreflight } from './lib/openwc-ast.mjs';
 import { detectStack } from './lib/stack-detect.mjs';
 
@@ -53,13 +71,15 @@ const BLOCKED_REPORT_PATH = path.join(PARITY_DIR, 'blocked-report.md');
 const HISTORY_PATH = path.join(PARITY_DIR, 'history.jsonl');
 const SUMMARY_REPORT_PATH = path.join(PARITY_DIR, 'SUMMARY.md');
 const QUARANTINE_DIR = path.join(PARITY_DIR, 'quarantine');
+const ALLOWED_DIFFS_PATH = path.join(PARITY_DIR, 'allowed-diffs.md');
 
 const DEFAULT_RULES = {
   adapted: false,
   apiUrlRegex: '^(\\/api\\/|\\/v\\d+\\/|https?:\\/\\/)',
   httpCalleeRegex: '^(axios|fetch|request|http|service|\\$http)(\\.(get|post|put|delete|patch))?$|\\.(post|put|delete|patch)$',
   uiFeedbackCalleeRegex: '^(message|notification|toast|Modal)\\.(error|warn|warning|success|info|confirm)$|^(alert|confirm)$',
-  stripUrlPrefixes: []
+  stripUrlPrefixes: [],
+  authRoutePatterns: ['/login', '/signin', '/oauth', '/callback', '/auth/callback', '/sso']
 };
 
 const STOPWORDS = new Set([
@@ -71,79 +91,15 @@ const STOPWORDS = new Set([
   'get', 'set', 'has', 'then', 'catch'
 ]);
 
-function ensureDir(dir) {
-  fs.mkdirSync(dir, { recursive: true });
-}
-
-function readJson(filePath, fallback) {
-  if (!fs.existsSync(filePath)) return fallback;
-  try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  } catch (err) {
-    console.error(`❌ JSON 解析失败: ${filePath}: ${err.message}`);
-    process.exit(1);
-  }
-}
-
-function writeJson(filePath, data) {
-  ensureDir(path.dirname(filePath));
-  fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + '\n', 'utf8');
-}
-
 function appendHistory(action, details = {}) {
-  ensureDir(PARITY_DIR);
-  fs.appendFileSync(
-    HISTORY_PATH,
-    JSON.stringify({ ts: new Date().toISOString(), action, ...details }) + '\n',
-    'utf8'
-  );
+  appendJsonl(HISTORY_PATH, action, details);
 }
 
 function readHistory() {
-  if (!fs.existsSync(HISTORY_PATH)) return [];
-  return fs
-    .readFileSync(HISTORY_PATH, 'utf8')
-    .split('\n')
-    .filter((l) => l.trim())
-    .map((l) => {
-      try {
-        return JSON.parse(l);
-      } catch {
-        return null;
-      }
-    })
-    .filter(Boolean);
+  return readJsonl(HISTORY_PATH);
 }
 
-function sha1Short(str) {
-  return crypto.createHash('sha1').update(str).digest('hex').slice(0, 12);
-}
-
-function tryGit(gitArgs, cwd = CWD) {
-  try {
-    return execFileSync('git', gitArgs, {
-      cwd,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      maxBuffer: 20 * 1024 * 1024
-    }).replace(/\s+$/, '');
-  } catch {
-    return null;
-  }
-}
-
-let cachedTs = null;
-function loadTypeScript() {
-  if (cachedTs) return cachedTs;
-  const req = createRequire(path.resolve(CWD, 'package.json'));
-  try {
-    cachedTs = process.env.PARITY_TS_PATH ? req(process.env.PARITY_TS_PATH) : req('typescript');
-    return cachedTs;
-  } catch {
-    console.error('❌ 未在当前项目 node_modules 找到 typescript，请在新分支根目录运行或设置 PARITY_TS_PATH。');
-    process.exit(1);
-  }
-}
+const VALID_VERDICTS = new Set(['MISSING', 'EXTRA', 'EQUIVALENT', 'ALLOWED_DIFF']);
 
 const BOOLEAN_FLAGS = new Set([
   'json',
@@ -156,7 +112,15 @@ const BOOLEAN_FLAGS = new Set([
   'auth-required',
   'no-install',
   'no-autostart',
-  'headed'
+  'headed',
+  'dry-run',
+  'apply',
+  'allow-inside-repo',
+  'allow-remote-url',
+  'refresh-auth-profile',
+  'reuse-running',
+  'allow-stale-golden',
+  'allow-real-writes'
 ]);
 
 const VALUE_FLAGS = new Set([
@@ -177,63 +141,57 @@ const VALUE_FLAGS = new Set([
   'mode',
   'old-cmd',
   'new-cmd',
-  'stack'
+  'stack',
+  'test-receipt',
+  'diff-id',
+  'cmd'
 ]);
+
+function makeCliError(message, exitCode = 1) {
+  const err = new Error(message);
+  err.exitCode = exitCode;
+  return err;
+}
 
 function parseCliArgs(argv) {
   const positional = [];
   const flags = {};
+  let passthrough = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    if (a === '--') {
+      passthrough = argv.slice(i + 1);
+      break;
+    }
     if (a.startsWith('--')) {
       const raw = a.slice(2);
       const eqIdx = raw.indexOf('=');
+      const name = eqIdx !== -1 ? raw.slice(0, eqIdx) : raw;
+      if (!BOOLEAN_FLAGS.has(name) && !VALUE_FLAGS.has(name)) {
+        throw makeCliError(`未知参数: --${name}`, 1);
+      }
       if (eqIdx !== -1) {
-        flags[raw.slice(0, eqIdx)] = raw.slice(eqIdx + 1);
-      } else if (BOOLEAN_FLAGS.has(raw)) {
-        flags[raw] = true;
-      } else if (VALUE_FLAGS.has(raw)) {
-        if (i + 1 < argv.length) {
-          flags[raw] = argv[++i];
-        } else {
-          flags[raw] = '';
+        if (BOOLEAN_FLAGS.has(name)) {
+          throw makeCliError(`布尔参数不接受赋值: --${name}`, 1);
         }
+        flags[name] = raw.slice(eqIdx + 1);
+      } else if (BOOLEAN_FLAGS.has(name)) {
+        flags[name] = true;
       } else {
-        const next = argv[i + 1];
-        if (next !== undefined && !next.startsWith('--')) {
-          flags[raw] = next;
-          i++;
-        } else {
-          flags[raw] = true;
+        if (i + 1 >= argv.length) {
+          throw makeCliError(`参数 --${name} 缺少值`, 1);
         }
+        flags[name] = argv[++i];
       }
     } else {
       positional.push(a);
     }
   }
-  return { cmd: positional[0], arg1: positional[1], flags };
+  return { cmd: positional[0], arg1: positional[1], flags, passthrough };
 }
 
 function collectSourceFiles(entryPath) {
-  const absEntry = path.resolve(CWD, entryPath);
-  if (!fs.existsSync(absEntry)) return [];
-  const stat = fs.statSync(absEntry);
-  if (stat.isFile()) return [absEntry];
-  const out = [];
-  for (const item of fs.readdirSync(absEntry, { withFileTypes: true })) {
-    if (['node_modules', 'dist', 'build', '.git', '.parity', '.migrate', '__tests__', '__mocks__'].includes(item.name)) continue;
-    const full = path.join(absEntry, item.name);
-    if (item.isDirectory()) {
-      out.push(...collectSourceFiles(full));
-    } else if (/\.(jsx?|tsx?|vue)$/i.test(item.name) && !/\.(test|spec|d)\.[jt]sx?$/i.test(item.name)) {
-      out.push(full);
-    }
-  }
-  return out.sort();
-}
-
-function toPosixRel(fromDir, absFile) {
-  return path.relative(fromDir, absFile).split(path.sep).join('/');
+  return collectAllSourceFiles(entryPath, { cwd: CWD, includeVue: true });
 }
 
 function detectEnvironment(flags = {}) {
@@ -379,14 +337,17 @@ function getLegacyGitDiffForPaths(config, fromRev, toRev, oldPaths) {
   );
 }
 
-function syncLegacyUpstream(config, modulesDoc, state, explicitFromRev = null) {
+function syncLegacyUpstream(config, modulesDoc, state, explicitFromRev = null, opts = {}) {
+  const dryRun = Boolean(opts.dryRun);
   const currentLegacyHead = getLegacyHead(config);
   if (!currentLegacyHead) return { synced: false, reason: 'legacy_git_unavailable' };
 
   if (!explicitFromRev && !config.lastLegacyHead) {
-    config.lastLegacyHead = currentLegacyHead;
-    writeJson(CONFIG_PATH, config);
-    return { synced: false, initializedBaseline: true, legacyHead: currentLegacyHead };
+    if (!dryRun) {
+      config.lastLegacyHead = currentLegacyHead;
+      writeJson(CONFIG_PATH, config);
+    }
+    return { synced: false, initializedBaseline: !dryRun, pendingBaselineInit: dryRun, legacyHead: currentLegacyHead };
   }
 
   const fromRev = explicitFromRev || state.activeLegacySync?.fromRev || config.lastLegacyHead;
@@ -441,30 +402,32 @@ function syncLegacyUpstream(config, modulesDoc, state, explicitFromRev = null) {
       .filter(matchesOldPaths)
       .map((absFile) => toPosixRel(CWD, absFile));
     affectedModules.push(mod.name);
-    const prev = state.modules[mod.name] || {};
-    const nextModState = {
-      ...prev,
-      status: 'PENDING',
-      reopenAttempts: 0,
-      quarantineCount: 0,
-      baseHeadBeforeFix: null,
-      lastFixRange: null,
-      preFixDirtyFiles: null,
-      legacyDeltaRange: { fromRev, toRev: currentLegacyHead },
-      lastUpdated: new Date().toISOString()
-    };
-    if (moduleDeletedOldPaths.length > 0) {
-      nextModState.legacyDeletedOldFiles = [
-        ...new Set([...(prev.legacyDeletedOldFiles || []), ...moduleDeletedOldPaths])
-      ];
-    } else {
-      delete nextModState.legacyDeletedOldFiles;
+    if (!dryRun) {
+      const prev = state.modules[mod.name] || {};
+      const nextModState = {
+        ...prev,
+        status: 'PENDING',
+        reopenAttempts: 0,
+        quarantineCount: 0,
+        baseHeadBeforeFix: null,
+        lastFixRange: null,
+        preFixDirtyFiles: null,
+        legacyDeltaRange: { fromRev, toRev: currentLegacyHead },
+        lastUpdated: new Date().toISOString()
+      };
+      if (moduleDeletedOldPaths.length > 0) {
+        nextModState.legacyDeletedOldFiles = [
+          ...new Set([...(prev.legacyDeletedOldFiles || []), ...moduleDeletedOldPaths])
+        ];
+      } else {
+        delete nextModState.legacyDeletedOldFiles;
+      }
+      state.modules[mod.name] = nextModState;
+      const diagJsonl = path.join(PARITY_DIR, 'diagnosis', `${mod.name}.jsonl`);
+      const activeAudit = path.join(PARITY_DIR, 'snapshots', `${mod.name}-active-audit.json`);
+      if (fs.existsSync(diagJsonl)) fs.rmSync(diagJsonl, { force: true });
+      if (fs.existsSync(activeAudit)) fs.rmSync(activeAudit, { force: true });
     }
-    state.modules[mod.name] = nextModState;
-    const diagJsonl = path.join(PARITY_DIR, 'diagnosis', `${mod.name}.jsonl`);
-    const activeAudit = path.join(PARITY_DIR, 'snapshots', `${mod.name}-active-audit.json`);
-    if (fs.existsSync(diagJsonl)) fs.rmSync(diagJsonl, { force: true });
-    if (fs.existsSync(activeAudit)) fs.rmSync(activeAudit, { force: true });
   }
 
   const cov = computeCoverage(config, modulesDoc);
@@ -472,32 +435,37 @@ function syncLegacyUpstream(config, modulesDoc, state, explicitFromRev = null) {
   const deletedFiles = [...deletedRelSet].sort();
 
   if (affectedModules.length === 0 && cov.uncoveredLegacy.length === 0 && cov.invalidPaths.length === 0) {
-    config.lastLegacyHead = currentLegacyHead;
-    writeJson(CONFIG_PATH, config);
-    appendHistory('LEGACY_SYNC_NOOP', { fromRev, toRev: currentLegacyHead, changedFilesCount: changedFiles.length });
-    return { synced: true, affectedModules: [], changedFiles, deletedFiles, fromRev, toRev: currentLegacyHead };
+    if (!dryRun) {
+      config.lastLegacyHead = currentLegacyHead;
+      writeJson(CONFIG_PATH, config);
+      appendHistory('LEGACY_SYNC_NOOP', { fromRev, toRev: currentLegacyHead, changedFilesCount: changedFiles.length });
+    }
+    return { synced: true, dryRun, affectedModules: [], changedFiles, deletedFiles, fromRev, toRev: currentLegacyHead };
   }
 
-  const prevSync = state.activeLegacySync || {};
-  state.activeLegacySync = {
-    fromRev,
-    toRev: currentLegacyHead,
-    changedFiles: [...new Set([...(prevSync.changedFiles || []), ...changedFiles])],
-    deletedFiles: [...new Set([...(prevSync.deletedFiles || []), ...deletedFiles])],
-    affectedModules: [...new Set([...(prevSync.affectedModules || []), ...affectedModules])],
-    updatedAt: new Date().toISOString()
-  };
-  writeJson(STATE_PATH, state);
-  appendHistory('LEGACY_UPSTREAM_SYNCED', {
-    fromRev,
-    toRev: currentLegacyHead,
-    affectedModules,
-    changedFilesCount: changedFiles.length,
-    deletedFilesCount: deletedFiles.length,
-    uncoveredLegacyCount: cov.uncoveredLegacy.length
-  });
+  if (!dryRun) {
+    const prevSync = state.activeLegacySync || {};
+    state.activeLegacySync = {
+      fromRev,
+      toRev: currentLegacyHead,
+      changedFiles: [...new Set([...(prevSync.changedFiles || []), ...changedFiles])],
+      deletedFiles: [...new Set([...(prevSync.deletedFiles || []), ...deletedFiles])],
+      affectedModules: [...new Set([...(prevSync.affectedModules || []), ...affectedModules])],
+      updatedAt: new Date().toISOString()
+    };
+    writeJson(STATE_PATH, state);
+    appendHistory('LEGACY_UPSTREAM_SYNCED', {
+      fromRev,
+      toRev: currentLegacyHead,
+      affectedModules,
+      changedFilesCount: changedFiles.length,
+      deletedFilesCount: deletedFiles.length,
+      uncoveredLegacyCount: cov.uncoveredLegacy.length
+    });
+  }
   return {
     synced: true,
+    dryRun,
     fromRev,
     toRev: currentLegacyHead,
     affectedModules,
@@ -553,35 +521,43 @@ function isLineIncremental(incMap, absFile, line) {
 
 const urlConstTableCache = new Map();
 
-function evalStaticStringWithMap(ts, node, localMap, depth = 0) {
+function evalStaticStringWithMap(ts, node, localMap, fallbackMap = null, depth = 0) {
   if (!node || depth > 4) return null;
   if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node)) {
-    return evalStaticStringWithMap(ts, node.expression, localMap, depth + 1);
+    return evalStaticStringWithMap(ts, node.expression, localMap, fallbackMap, depth + 1);
   }
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text;
-  if (ts.isIdentifier(node)) return localMap.has(node.text) ? localMap.get(node.text) : null;
+  if (ts.isIdentifier(node)) {
+    if (localMap.has(node.text)) return localMap.get(node.text);
+    if (fallbackMap && fallbackMap.has(node.text)) return fallbackMap.get(node.text);
+    return null;
+  }
   if (ts.isPropertyAccessExpression(node)) {
     const key = node.getText().replace(/\s+/g, '');
-    return localMap.has(key) ? localMap.get(key) : null;
+    if (localMap.has(key)) return localMap.get(key);
+    if (fallbackMap && fallbackMap.has(key)) return fallbackMap.get(key);
+    return null;
   }
   if (ts.isElementAccessExpression(node) && node.argumentExpression && ts.isStringLiteral(node.argumentExpression)) {
     const key = `${node.expression.getText().replace(/\s+/g, '')}.${node.argumentExpression.text}`;
-    return localMap.has(key) ? localMap.get(key) : null;
+    if (localMap.has(key)) return localMap.get(key);
+    if (fallbackMap && fallbackMap.has(key)) return fallbackMap.get(key);
+    return null;
   }
   if (ts.isTemplateExpression(node)) {
     return (
       node.head.text +
       node.templateSpans
         .map((s) => {
-          const v = evalStaticStringWithMap(ts, s.expression, localMap, depth + 1);
+          const v = evalStaticStringWithMap(ts, s.expression, localMap, fallbackMap, depth + 1);
           return `${v !== null ? v : ':param'}${s.literal.text}`;
         })
         .join('')
     ).replace(/(:param)+/g, ':param');
   }
   if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-    const left = evalStaticStringWithMap(ts, node.left, localMap, depth + 1);
-    const right = evalStaticStringWithMap(ts, node.right, localMap, depth + 1);
+    const left = evalStaticStringWithMap(ts, node.left, localMap, fallbackMap, depth + 1);
+    const right = evalStaticStringWithMap(ts, node.right, localMap, fallbackMap, depth + 1);
     if (left === null && right === null) return null;
     return `${left !== null ? left : ':param'}${right !== null ? right : ':param'}`.replace(/(:param)+/g, ':param');
   }
@@ -596,9 +572,37 @@ function buildUrlConstantTable(sideRoot, rules) {
   const ts = loadTypeScript();
   const apiUrlRe = new RegExp(rules.apiUrlRegex, 'i');
   const constMap = new Map();
+  const globalStrings = new Map();
   const files = collectSourceFiles(sideRoot);
 
-  const walkObjectLiteral = (sf, objNode, prefix, localStrings, depth) => {
+  const parsedUnits = [];
+  for (const absFile of files) {
+    let code = '';
+    try {
+      code = fs.readFileSync(absFile, 'utf8');
+    } catch {
+      continue;
+    }
+    const ext = path.extname(absFile).toLowerCase();
+    if (ext === '.vue') {
+      const sfc = vueSfc.parseVueSfc(code);
+      for (const blk of sfc.scripts) {
+        const kind = blk.isTs ? ts.ScriptKind.TS : ts.ScriptKind.JS;
+        parsedUnits.push({
+          sf: ts.createSourceFile(absFile, blk.content, ts.ScriptTarget.Latest, true, kind),
+          localStrings: new Map()
+        });
+      }
+    } else {
+      const kind = ext === '.ts' ? ts.ScriptKind.TS : ext === '.tsx' ? ts.ScriptKind.TSX : ts.ScriptKind.JSX;
+      parsedUnits.push({
+        sf: ts.createSourceFile(absFile, code, ts.ScriptTarget.Latest, true, kind),
+        localStrings: new Map()
+      });
+    }
+  }
+
+  const walkObjectLiteral = (objNode, prefix, localStrings, fallbackMap, depth) => {
     if (depth > 3) return;
     for (const prop of objNode.properties) {
       if (!ts.isPropertyAssignment(prop)) continue;
@@ -611,61 +615,62 @@ function buildUrlConstantTable(sideRoot, rules) {
       let init = prop.initializer;
       while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init)) init = init.expression;
       if (ts.isObjectLiteralExpression(init)) {
-        walkObjectLiteral(sf, init, fullKey, localStrings, depth + 1);
+        walkObjectLiteral(init, fullKey, localStrings, fallbackMap, depth + 1);
       } else {
-        const val = evalStaticStringWithMap(ts, init, localStrings);
+        const val = evalStaticStringWithMap(ts, init, localStrings, fallbackMap);
         if (val !== null) {
           localStrings.set(fullKey, val);
+          if (!globalStrings.has(fullKey) || fallbackMap) globalStrings.set(fullKey, val);
           if (apiUrlRe.test(val)) constMap.set(fullKey, val);
         }
       }
     }
   };
 
-  for (const absFile of files) {
-    let code = '';
-    try {
-      code = fs.readFileSync(absFile, 'utf8');
-    } catch {
-      continue;
+  const runPass = (fallbackMap) => {
+    for (const { sf, localStrings } of parsedUnits) {
+      const visitConst = (node) => {
+        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+          const name = node.name.text;
+          let init = node.initializer;
+          while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init)) init = init.expression;
+          if (ts.isObjectLiteralExpression(init)) {
+            walkObjectLiteral(init, name, localStrings, fallbackMap, 1);
+          } else {
+            const val = evalStaticStringWithMap(ts, init, localStrings, fallbackMap);
+            if (val !== null) {
+              localStrings.set(name, val);
+              if (!globalStrings.has(name) || (fallbackMap && val !== ':param' && !val.includes(':param'))) {
+                globalStrings.set(name, val);
+              }
+              if (apiUrlRe.test(val)) constMap.set(name, val);
+            }
+          }
+        } else if (ts.isEnumDeclaration(node) && node.name) {
+          const enumName = node.name.text;
+          for (const member of node.members) {
+            const mName =
+              ts.isIdentifier(member.name) || ts.isStringLiteral(member.name) ? member.name.text : null;
+            if (!mName || !member.initializer) continue;
+            if (ts.isStringLiteral(member.initializer) || ts.isNoSubstitutionTemplateLiteral(member.initializer)) {
+              const fullKey = `${enumName}.${mName}`;
+              const val = member.initializer.text;
+              localStrings.set(fullKey, val);
+              globalStrings.set(fullKey, val);
+              if (apiUrlRe.test(val)) constMap.set(fullKey, val);
+            }
+          }
+        }
+        ts.forEachChild(node, visitConst);
+      };
+      visitConst(sf);
     }
-    const ext = path.extname(absFile).toLowerCase();
-    const kind = ext === '.ts' ? ts.ScriptKind.TS : ext === '.tsx' ? ts.ScriptKind.TSX : ts.ScriptKind.JSX;
-    const sf = ts.createSourceFile(absFile, code, ts.ScriptTarget.Latest, true, kind);
-    const localStrings = new Map();
+  };
 
-    const visitConst = (node) => {
-      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
-        const name = node.name.text;
-        let init = node.initializer;
-        while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init)) init = init.expression;
-        if (ts.isObjectLiteralExpression(init)) {
-          walkObjectLiteral(sf, init, name, localStrings, 1);
-        } else {
-          const val = evalStaticStringWithMap(ts, init, localStrings);
-          if (val !== null) {
-            localStrings.set(name, val);
-            if (apiUrlRe.test(val)) constMap.set(name, val);
-          }
-        }
-      } else if (ts.isEnumDeclaration(node) && node.name) {
-        const enumName = node.name.text;
-        for (const member of node.members) {
-          const mName =
-            ts.isIdentifier(member.name) || ts.isStringLiteral(member.name) ? member.name.text : null;
-          if (!mName || !member.initializer) continue;
-          if (ts.isStringLiteral(member.initializer) || ts.isNoSubstitutionTemplateLiteral(member.initializer)) {
-            const fullKey = `${enumName}.${mName}`;
-            const val = member.initializer.text;
-            localStrings.set(fullKey, val);
-            if (apiUrlRe.test(val)) constMap.set(fullKey, val);
-          }
-        }
-      }
-      ts.forEachChild(node, visitConst);
-    };
-    visitConst(sf);
-  }
+  // Pass 1: collect literal constants across all files (including .vue <script> blocks)
+  runPass(null);
+  // Pass 2: resolve references to constants declared in files ordered later
+  runPass(globalStrings);
 
   urlConstTableCache.set(cacheKey, constMap);
   return constMap;
@@ -910,18 +915,31 @@ function scanPaths(side, targetPaths, sideRoot, rules, incMap = new Map()) {
 
     const scanUnits = [];
     if (ext === '.vue') {
-      const sfc = parseVueSfc(code);
+      const sfc = vueSfc.parseVueSfc(code);
       for (const blk of sfc.scripts) {
         scanUnits.push({
           text: blk.content,
           lineOffset: blk.startLine - 1,
           kind: blk.isTs ? ts.ScriptKind.TS : ts.ScriptKind.JS
         });
-        for (const ve of extractVuexEffects(blk.content, blk.startLine, relFile)) {
+        for (const ve of vueSfc.extractVuexEffects(blk.content, blk.startLine, relFile)) {
+          const normCategory =
+            ve.category === 'ReduxDispatch' || ve.category === 'StoreDispatch' ? 'StoreDispatch' : ve.category;
           effects.push({
             ...ve,
+            category: normCategory,
             inc: isLineIncremental(incMap, absFile, ve.line),
-            fp: nextFingerprint('EFF', relFile, ve.scope, ve.category, ve.key)
+            fp: nextFingerprint('EFF', relFile, ve.scope, normCategory, ve.key)
+          });
+        }
+        const emitEffects = vueSfc.extractVueEmitEffects?.(blk.content, blk.startLine, relFile) || [];
+        for (const em of emitEffects) {
+          const cat = em.category || 'ComponentEvent';
+          effects.push({
+            ...em,
+            category: cat,
+            inc: isLineIncremental(incMap, absFile, em.line),
+            fp: nextFingerprint('EFF', relFile, em.scope || '(vue-emit)', cat, em.key)
           });
         }
       }
@@ -953,10 +971,46 @@ function scanPaths(side, targetPaths, sideRoot, rules, incMap = new Map()) {
       const sf = ts.createSourceFile(absFile, unit.text, ts.ScriptTarget.Latest, true, unit.kind);
       const scopeStack = [];
       const localStrings = new Map();
+      const consumedUrlNodes = new Set();
       const { connectedActions, destructuredConnectedActions } =
         side === 'OLD'
           ? collectConnectedActionNames(ts, sf)
           : { connectedActions: new Set(), destructuredConnectedActions: new Set() };
+
+      const markConsumedUrlNode = (n) => {
+        if (!n) return;
+        consumedUrlNodes.add(n);
+        if (ts.isParenthesizedExpression(n) || ts.isAsExpression(n)) {
+          markConsumedUrlNode(n.expression);
+        }
+      };
+
+      const describeArgShape = (arg) => {
+        let cur = arg;
+        while (cur && (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur))) cur = cur.expression;
+        if (!cur) return 'empty';
+        if (ts.isObjectLiteralExpression(cur)) {
+          const keys = [];
+          for (const p of cur.properties) {
+            if (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p) || ts.isMethodDeclaration(p)) {
+              const nameText =
+                ts.isIdentifier(p.name) || ts.isStringLiteral(p.name) || ts.isNumericLiteral(p.name)
+                  ? p.name.text
+                  : p.name?.getText(sf);
+              if (nameText) keys.push(nameText);
+            } else if (ts.isSpreadAssignment(p)) {
+              keys.push('...spread');
+            }
+          }
+          return `{${[...new Set(keys)].sort().join(',')}}`;
+        }
+        if (ts.isArrayLiteralExpression(cur)) return `[${cur.elements.length}]`;
+        if (ts.isStringLiteral(cur) || ts.isNoSubstitutionTemplateLiteral(cur) || ts.isTemplateExpression(cur)) return 'string';
+        if (ts.isNumericLiteral(cur)) return 'number';
+        if (cur.kind === ts.SyntaxKind.TrueKeyword || cur.kind === ts.SyntaxKind.FalseKeyword) return 'boolean';
+        if (cur.kind === ts.SyntaxKind.NullKeyword) return 'null';
+        return 'expr';
+      };
 
       const locOf = (node) => {
         const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
@@ -1000,7 +1054,7 @@ function scanPaths(side, targetPaths, sideRoot, rules, incMap = new Map()) {
         ts.isBinaryExpression(node.parent) &&
         node.parent.operatorToken.kind === ts.SyntaxKind.PlusToken
       );
-      if (isTopPlus) {
+      if (isTopPlus && !consumedUrlNodes.has(node)) {
         const str = extractUrlString(node, sf, localStrings, false);
         if (str && apiUrlRe.test(str)) {
           const info = locOf(node);
@@ -1021,6 +1075,7 @@ function scanPaths(side, targetPaths, sideRoot, rules, incMap = new Map()) {
 
         if (httpCalleeRe.test(callee)) {
           let u = firstArg ? extractUrlString(firstArg, sf, localStrings, true) : null;
+          let matchedUrlNode = u ? firstArg : null;
           if (!u && firstArg && ts.isObjectLiteralExpression(firstArg)) {
             const urlProp = firstArg.properties.find(
               (p) =>
@@ -1030,9 +1085,11 @@ function scanPaths(side, targetPaths, sideRoot, rules, incMap = new Map()) {
             );
             if (urlProp) {
               u = extractUrlString(urlProp.initializer, sf, localStrings, true);
+              if (u) matchedUrlNode = urlProp.initializer;
             }
           }
           if (u) {
+            if (matchedUrlNode) markConsumedUrlNode(matchedUrlNode);
             const info = locOf(node);
             const key = normalizeApiPath(u);
             apis.push({
@@ -1054,6 +1111,7 @@ function scanPaths(side, targetPaths, sideRoot, rules, incMap = new Map()) {
           });
         };
 
+        const callbackPropMatch = callee.match(/^(?:this\.)?props\??\.(on[A-Z][A-Za-z0-9_$]*)$/);
         if (
           /^(window\.)?(localStorage|sessionStorage)\.(getItem|setItem|removeItem)$/.test(callee) ||
           /^Cookies\.(get|set|remove)$/.test(callee)
@@ -1064,14 +1122,22 @@ function scanPaths(side, targetPaths, sideRoot, rules, incMap = new Map()) {
         } else if (uiFeedbackRe.test(callee)) {
           pushEffect('UIFeedback', `${callee}(${firstText})`);
         } else if (/(^|\.)dispatch$/.test(callee) && firstArg) {
-          pushEffect('ReduxDispatch', `dispatch(${firstText})`);
+          if (!(ext === '.vue' && /(^|\.)\$store\.dispatch$/.test(callee))) {
+            pushEffect('ReduxDispatch', `dispatch(${firstText})`);
+          }
         } else if (side === 'OLD' && connectedActions.size > 0) {
           const propMatch = callee.match(/^(?:this\.)?props\.([A-Za-z_$][A-Za-z0-9_$]*)$/);
           if (propMatch && connectedActions.has(propMatch[1])) {
             pushEffect('ReduxDispatch', `connectProp(${propMatch[1]}(${firstText}))`);
           } else if (ts.isIdentifier(node.expression) && destructuredConnectedActions.has(node.expression.text)) {
             pushEffect('ReduxDispatch', `connectProp(${node.expression.text}(${firstText}))`);
+          } else if (callbackPropMatch && node.arguments.length >= 1) {
+            const shapes = node.arguments.map(describeArgShape).join(',');
+            pushEffect('ComponentEvent', `${callbackPropMatch[1]}(${shapes})`);
           }
+        } else if (callbackPropMatch && node.arguments.length >= 1) {
+          const shapes = node.arguments.map(describeArgShape).join(',');
+          pushEffect('ComponentEvent', `${callbackPropMatch[1]}(${shapes})`);
         }
       }
 
@@ -1161,9 +1227,44 @@ function diffByKey(oldArr, newArr) {
   for (const x of newArr) newKeys.set(x.key, [...(newKeys.get(x.key) || []), x]);
   const onlyOld = [];
   const onlyNew = [];
-  for (const [k, items] of oldKeys) if (!newKeys.has(k)) onlyOld.push(...items);
-  for (const [k, items] of newKeys) if (!oldKeys.has(k)) onlyNew.push(...items);
+  const allKeys = new Set([...oldKeys.keys(), ...newKeys.keys()]);
+
+  for (const k of allKeys) {
+    const oList = [...(oldKeys.get(k) || [])];
+    const nList = [...(newKeys.get(k) || [])];
+    const oldCount = oList.length;
+    const newCount = nList.length;
+    const usedOld = new Set();
+    const usedNew = new Set();
+
+    // First pair items with matching normalized scope
+    for (let oi = 0; oi < oList.length; oi++) {
+      const oScope = normalizeToken(oList[oi].scope || '');
+      const ni = nList.findIndex((nItem, idx) => !usedNew.has(idx) && normalizeToken(nItem.scope || '') === oScope);
+      if (ni !== -1) {
+        usedOld.add(oi);
+        usedNew.add(ni);
+      }
+    }
+
+    // Then greedily pair remaining up to Math.min(oldCount, newCount)
+    const remOld = oList.filter((_, idx) => !usedOld.has(idx));
+    const remNew = nList.filter((_, idx) => !usedNew.has(idx));
+    const pairCount = Math.min(remOld.length, remNew.length);
+    const hasCountMismatch = oldCount > 0 && newCount > 0 && oldCount !== newCount;
+
+    for (let i = pairCount; i < remOld.length; i++) {
+      onlyOld.push(hasCountMismatch ? { ...remOld[i], countDiff: { oldCount, newCount } } : remOld[i]);
+    }
+    for (let i = pairCount; i < remNew.length; i++) {
+      onlyNew.push(hasCountMismatch ? { ...remNew[i], countDiff: { oldCount, newCount } } : remNew[i]);
+    }
+  }
   return { onlyOld, onlyNew };
+}
+
+function formatCountDiff(x) {
+  return x.countDiff ? ` [调用次数: old=${x.countDiff.oldCount}, new=${x.countDiff.newCount}]` : '';
 }
 
 function computeModuleDiff(mod, config, rules, ledger, overrideSinceRev = null) {
@@ -1192,10 +1293,10 @@ function computeModuleDiff(mod, config, rules, ledger, overrideSinceRev = null) 
   const rawSuspects = [];
   const apiDiff = diffByKey(oldRes.apis, newRes.apis);
   apiDiff.onlyOld.forEach((x, i) =>
-    rawSuspects.push({ id: `API-OLD-${i + 1}`, section: 'API-OLD', side: 'OLD', label: x.raw, ...x })
+    rawSuspects.push({ id: `API-OLD-${i + 1}`, section: 'API-OLD', side: 'OLD', label: `${x.raw}${formatCountDiff(x)}`, ...x })
   );
   apiDiff.onlyNew.forEach((x, i) =>
-    rawSuspects.push({ id: `API-NEW-${i + 1}`, section: 'API-NEW', side: 'NEW', label: x.raw, ...x })
+    rawSuspects.push({ id: `API-NEW-${i + 1}`, section: 'API-NEW', side: 'NEW', label: `${x.raw}${formatCountDiff(x)}`, ...x })
   );
 
   const effDiff = diffByKey(
@@ -1203,10 +1304,10 @@ function computeModuleDiff(mod, config, rules, ledger, overrideSinceRev = null) 
     newRes.effects.filter((e) => e.category !== 'ReduxDispatch')
   );
   effDiff.onlyOld.forEach((x, i) =>
-    rawSuspects.push({ id: `EFF-OLD-${i + 1}`, section: 'EFF-OLD', side: 'OLD', label: `[${x.category}] ${x.key}`, ...x })
+    rawSuspects.push({ id: `EFF-OLD-${i + 1}`, section: 'EFF-OLD', side: 'OLD', label: `[${x.category}] ${x.key}${formatCountDiff(x)}`, ...x })
   );
   effDiff.onlyNew.forEach((x, i) =>
-    rawSuspects.push({ id: `EFF-NEW-${i + 1}`, section: 'EFF-NEW', side: 'NEW', label: `[${x.category}] ${x.key}`, ...x })
+    rawSuspects.push({ id: `EFF-NEW-${i + 1}`, section: 'EFF-NEW', side: 'NEW', label: `[${x.category}] ${x.key}${formatCountDiff(x)}`, ...x })
   );
 
   const reduxActions = oldRes.effects.filter((e) => e.category === 'ReduxDispatch');
@@ -1319,37 +1420,82 @@ function computeCoverage(config, modulesDoc) {
   };
 }
 
-function loadDiagnosisJsonl(modName) {
-  const p = path.join(PARITY_DIR, 'diagnosis', `${modName}.jsonl`);
+function loadAllowedDiffs() {
   const map = new Map();
-  if (!fs.existsSync(p)) return map;
-  for (const line of fs.readFileSync(p, 'utf8').split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const obj = JSON.parse(trimmed);
-      if (obj && obj.id) map.set(obj.id, obj);
-    } catch {}
+  if (!fs.existsSync(ALLOWED_DIFFS_PATH)) return map;
+  const text = fs.readFileSync(ALLOWED_DIFFS_PATH, 'utf8');
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!/^\|\s*DIFF-/i.test(trimmed)) continue;
+    const cells = trimmed
+      .replace(/^\|/, '')
+      .replace(/\|$/, '')
+      .split('|')
+      .map((c) => c.trim());
+    if (cells.length < 5) continue;
+    const id = cells[0].toUpperCase();
+    map.set(id, {
+      id,
+      module: cells[1],
+      oldBehavior: cells[2],
+      newBehavior: cells[3],
+      reason: cells[4]
+    });
   }
   return map;
 }
 
-function orderedModules(modulesDoc) {
-  return [...(modulesDoc.modules || [])].sort((a, b) => (b.layer || 1) - (a.layer || 1));
+function validateAllowedDiffId(rawDiffId, modName, allowedDiffsMap = null) {
+  const diffId = typeof rawDiffId === 'string' ? rawDiffId.trim().toUpperCase() : '';
+  if (!diffId) {
+    return { ok: false, error: 'ALLOWED_DIFF 必须在 diffId 字段或 evidence 中提供已登记的 DIFF-xxx 编号' };
+  }
+  const allowedDiffs = allowedDiffsMap || loadAllowedDiffs();
+  const entry = allowedDiffs.get(diffId);
+  if (!entry) {
+    return { ok: false, error: `白名单 .parity/allowed-diffs.md 中未找到 ${diffId}` };
+  }
+  const modTargets = String(entry.module || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const matchesModule =
+    modTargets.includes(String(modName).toLowerCase()) ||
+    modTargets.includes('*') ||
+    modTargets.includes('all') ||
+    modTargets.includes('global');
+  if (!matchesModule) {
+    return { ok: false, error: `${diffId} 注册于模块 [${entry.module}]，不适用于 [${modName}]` };
+  }
+  return { ok: true, diffId, entry };
 }
 
-function getDirtyWorkspaceFiles() {
-  const out = tryGit(['status', '--porcelain', '-uall']);
-  if (!out) return [];
-  const files = [];
-  for (const line of out.split('\n')) {
-    if (!line.trim()) continue;
-    const filePart = line.slice(3).trim().replace(/^"|"$/g, '');
-    const cleanPath = filePart.includes(' -> ') ? filePart.split(' -> ')[1] : filePart;
-    if (cleanPath.startsWith('.parity/') || cleanPath === '.parity') continue;
-    files.push({ status: line.slice(0, 2), path: cleanPath });
+function loadDiagnosisJsonl(modName) {
+  const p = path.join(PARITY_DIR, 'diagnosis', `${modName}.jsonl`);
+  const byFp = new Map();
+  const byId = new Map();
+  for (const obj of readJsonl(p)) {
+    if (!obj || typeof obj !== 'object') continue;
+    if (obj.fp) byFp.set(obj.fp, obj);
+    if (obj.id) byId.set(obj.id, obj);
   }
-  return files;
+  return { byFp, byId };
+}
+
+function findDiagnosisRecord(recorded, item) {
+  if (!recorded || !item) return null;
+  if (item.fp && recorded.byFp.has(item.fp)) {
+    return recorded.byFp.get(item.fp);
+  }
+  if (item.id && recorded.byId.has(item.id)) {
+    const rec = recorded.byId.get(item.id);
+    if (!rec.fp) return rec;
+  }
+  return null;
+}
+
+function orderedModules(modulesDoc) {
+  return [...(modulesDoc.modules || [])].sort((a, b) => (b.layer || 1) - (a.layer || 1));
 }
 
 function fileBelongsToPaths(relFilePath, targetPaths) {
@@ -1362,7 +1508,7 @@ function fileBelongsToPaths(relFilePath, targetPaths) {
 
 function isTestFilePath(relFilePath) {
   const norm = relFilePath.split(path.sep).join('/');
-  return /\.(test|spec)\.[jt]sx?$/i.test(norm) || /(^|\/)(__tests__|tests?)\//i.test(norm);
+  return /\.(test|spec)\.(?:[jt]sx?|mjs)$/i.test(norm) || /(^|\/)(__tests__|tests?)\//i.test(norm);
 }
 
 function fileBelongsToModule(relFilePath, mod) {
@@ -1373,12 +1519,12 @@ function fileBelongsToModule(relFilePath, mod) {
   const normFile = relFilePath.split(path.sep).join('/').replace(/^\.\//, '');
   for (const tp of mod.newPaths || []) {
     const normTp = tp.split(path.sep).join('/').replace(/^\.\//, '');
-    const extMatch = normTp.match(/\.[jt]sx?$/i);
+    const extMatch = normTp.match(SOURCE_EXT_RE);
     if (!extMatch) continue;
     const dir = path.posix.dirname(normTp);
     const base = path.posix.basename(normTp, extMatch[0]).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const dirPrefix = dir === '.' ? '' : `${dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/`;
-    const siblingRe = new RegExp(`^${dirPrefix}(?:__tests__/)?${base}\\.(test|spec)\\.[jt]sx?$`, 'i');
+    const siblingRe = new RegExp(`^${dirPrefix}(?:__tests__/)?${base}\\.(test|spec)\\.(?:[jt]sx?|mjs)$`, 'i');
     if (siblingRe.test(normFile)) return true;
   }
   return false;
@@ -1386,10 +1532,12 @@ function fileBelongsToModule(relFilePath, mod) {
 
 function getSessionDirtyFiles(mod, modState, allDirty) {
   const preExisting = new Set(modState?.preFixDirtyFiles || []);
+  const belongsToMod = (d) =>
+    fileBelongsToModule(d.path, mod) || Boolean(d.origPath && fileBelongsToModule(d.origPath, mod));
   if (modState?.status === 'FIXING') {
-    return allDirty.filter((d) => !preExisting.has(d.path));
+    return allDirty.filter((d) => !preExisting.has(d.path) && belongsToMod(d));
   }
-  return allDirty.filter((d) => fileBelongsToModule(d.path, mod));
+  return allDirty.filter(belongsToMod);
 }
 
 function isAllowedResumeDirtyFile(relFilePath, mod, preExistingSet) {
@@ -1397,17 +1545,6 @@ function isAllowedResumeDirtyFile(relFilePath, mod, preExistingSet) {
   if (fileBelongsToModule(relFilePath, mod)) return true;
   if (isTestFilePath(relFilePath)) return true;
   return false;
-}
-
-function detectCommitConvention() {
-  const gitCommitMsgHookPath = tryGit(['rev-parse', '--git-path', 'hooks/commit-msg']);
-  const hasCommitMsgHook = Boolean(
-    (gitCommitMsgHookPath && fs.existsSync(path.resolve(CWD, gitCommitMsgHookPath))) ||
-      fs.existsSync(path.resolve(CWD, '.husky/commit-msg'))
-  );
-  const recentLog = tryGit(['log', '-n', '5', '--no-merges', '--format=%s']) || '';
-  const recentCommitSubjects = recentLog.split('\n').map((s) => s.trim()).filter(Boolean);
-  return { hasCommitMsgHook, recentCommitSubjects };
 }
 
 // ============================================================================
@@ -1470,8 +1607,12 @@ function harvestV1Rules(rules) {
 function harvestV1Diagnoses(config, rules, modulesDoc, state, ledger, assumeFixed = false) {
   let harvestedFpCount = 0;
   let adoptedModulesCount = 0;
+  let rejectedAllowedDiffCount = 0;
+  const rejectedAllowedDiffReasons = [];
+  const allowedDiffs = loadAllowedDiffs();
 
   for (const mod of modulesDoc.modules || []) {
+    let moduleRejectedAllowedDiff = false;
     const diagMdPath = path.join(PARITY_DIR, `${mod.name}-diagnosis.md`);
     const auditMdPath = path.join(PARITY_DIR, `${mod.name}-audit.md`);
     if (!fs.existsSync(diagMdPath)) continue;
@@ -1493,12 +1634,16 @@ function harvestV1Diagnoses(config, rules, modulesDoc, state, ledger, assumeFixe
     const verdictById = new Map();
     let currentSectionVerdict = null;
     for (const line of diagText.split('\n')) {
-      if (/EQUIVALENT|等价已核销/.test(line) && /^#{1,4}|^\d+\.\s*\*\*/.test(line.trim())) {
-        currentSectionVerdict = 'EQUIVALENT';
-      } else if (/MISSING|确认遗漏/.test(line) && /^#{1,4}|^\d+\.\s*\*\*/.test(line.trim())) {
-        currentSectionVerdict = 'MISSING';
-      } else if (/EXTRA|确认多出/.test(line) && /^#{1,4}|^\d+\.\s*\*\*/.test(line.trim())) {
-        currentSectionVerdict = 'EXTRA';
+      const trimmedLine = line.trim();
+      if (/^#{1,6}\s|^\d+\.\s*\*\*/.test(trimmedLine)) {
+        currentSectionVerdict = null;
+        if (/EQUIVALENT|等价已核销/.test(trimmedLine)) {
+          currentSectionVerdict = 'EQUIVALENT';
+        } else if (/MISSING|确认遗漏/.test(trimmedLine)) {
+          currentSectionVerdict = 'MISSING';
+        } else if (/EXTRA|确认多出/.test(trimmedLine)) {
+          currentSectionVerdict = 'EXTRA';
+        }
       }
 
       const idMatches = [...line.matchAll(/\b((?:API|EFF|DEC)-(?:OLD|NEW)-\d+|REDUX-\d+)\b/g)];
@@ -1533,6 +1678,17 @@ function harvestV1Diagnoses(config, rules, modulesDoc, state, ledger, assumeFixe
         }
       }
       if (matchedVerdict && (matchedVerdict.verdict === 'EQUIVALENT' || matchedVerdict.verdict === 'ALLOWED_DIFF')) {
+        if (matchedVerdict.verdict === 'ALLOWED_DIFF') {
+          // 收编同样不得制造永久免审：ALLOWED_DIFF 必须能在 .parity/allowed-diffs.md 找到且归属当前模块
+          const diffIdMatch = matchedVerdict.evidence.match(/\bDIFF-[A-Za-z0-9_-]+\b/i);
+          const check = validateAllowedDiffId(diffIdMatch ? diffIdMatch[0] : null, mod.name, allowedDiffs);
+          if (!check.ok) {
+            moduleRejectedAllowedDiff = true;
+            rejectedAllowedDiffCount++;
+            rejectedAllowedDiffReasons.push(`[${mod.name}] ${item.id}: ${check.error}`);
+            continue;
+          }
+        }
         ledger.fingerprints[item.fp] = {
           verdict: matchedVerdict.verdict,
           module: mod.name,
@@ -1560,14 +1716,17 @@ function harvestV1Diagnoses(config, rules, modulesDoc, state, ledger, assumeFixe
     );
     const modState = state.modules[mod.name] || {};
     if (modState.status !== 'VERIFIED') {
-      modState.status = assumeFixed || hasExplicitFixed || !hasUnfixedMissingOrExtra ? 'FIXED' : 'AUDITED';
+      modState.status =
+        assumeFixed || hasExplicitFixed || (!hasUnfixedMissingOrExtra && !moduleRejectedAllowedDiff)
+          ? 'FIXED'
+          : 'AUDITED';
       modState.adoptedFromV1 = true;
       modState.lastUpdated = new Date().toISOString();
       state.modules[mod.name] = modState;
     }
   }
 
-  return { adoptedModulesCount, harvestedFpCount };
+  return { adoptedModulesCount, harvestedFpCount, rejectedAllowedDiffCount, rejectedAllowedDiffReasons };
 }
 
 // ============================================================================
@@ -1576,6 +1735,7 @@ function harvestV1Diagnoses(config, rules, modulesDoc, state, ledger, assumeFixe
 
 function cmdInit(flags) {
   ensureDir(PARITY_DIR);
+  ensureToolDirGitignore(PARITY_DIR, 'parity');
   const detected = detectEnvironment(flags);
   const existingConfig = readJson(CONFIG_PATH, {});
   const config = { ...detected, ...existingConfig };
@@ -1639,7 +1799,7 @@ function cmdAdopt(flags) {
 
   const state = readJson(STATE_PATH, { modules: {} });
   const ledger = readJson(LEDGER_PATH, { fingerprints: {} });
-  const { adoptedModulesCount, harvestedFpCount } = harvestV1Diagnoses(
+  const { adoptedModulesCount, harvestedFpCount, rejectedAllowedDiffCount, rejectedAllowedDiffReasons } = harvestV1Diagnoses(
     config,
     rules,
     modulesDoc,
@@ -1656,10 +1816,17 @@ function cmdAdopt(flags) {
     totalModules: modulesDoc.modules.length,
     adoptedModulesCount,
     harvestedFpCount,
+    rejectedAllowedDiffCount,
     coveredLegacyFiles: cov.coveredLegacyCount,
     totalLegacyFiles: cov.totalLegacy,
     uncoveredLegacyFiles: cov.uncoveredLegacy.length
   });
+  if (rejectedAllowedDiffCount > 0) {
+    console.warn(`⚠️ 已拒绝 ${rejectedAllowedDiffCount} 条未登记的 ALLOWED_DIFF 免审（需先在 .parity/allowed-diffs.md 登记 DIFF-xxx 且归属该模块）:`);
+    for (const reason of rejectedAllowedDiffReasons.slice(0, 20)) {
+      console.warn(`   - ${reason}`);
+    }
+  }
   console.log(`✅ 第一轮成果收编完成:`);
   console.log(`   导入模块映射: +${importedMapCount} 个（当前共 ${modulesDoc.modules.length} 个） | 继承旧脚本自定义正则: ${rulesHarvested ? '是' : '默认/已存'}`);
   console.log(`   收编已有诊断单: ${adoptedModulesCount} 个模块 | 写入无行号免审指纹: +${harvestedFpCount} 条`);
@@ -1703,42 +1870,72 @@ function cmdVerifyMap(flags = {}) {
   console.log(`✅ 模块映射校验通过: 老分支 ${cov.totalLegacy}/${cov.totalLegacy} (100%) 文件已全部覆盖，共 ${modulesDoc.modules.length} 个模块。`);
 }
 
-function autoPromoteLegacyBlocked(state) {
+function cmdDirtyCheck(flags = {}) {
+  const dirty = getDirtyWorkspaceFiles(CWD);
+  if (flags.json) {
+    console.log(JSON.stringify({ clean: dirty.length === 0, dirtyFiles: dirty }, null, 2));
+  } else if (dirty.length === 0) {
+    console.log('✅ 工作区干净（已忽略 .parity/ 与 .migrate/）。');
+  } else {
+    console.error(`❌ 检测到 ${dirty.length} 个未提交改动文件:`);
+    for (const d of dirty) {
+      console.error(`   - ${d.status} ${d.origPath ? `${d.origPath} -> ${d.path}` : d.path}`);
+    }
+  }
+  if (dirty.length > 0) process.exit(2);
+}
+
+function autoPromoteLegacyBlocked(state, opts = {}) {
+  const dryRun = Boolean(opts.dryRun);
   const promoted = [];
   for (const [name, st] of Object.entries(state.modules || {})) {
     if (st && st.status === 'BLOCKED' && !st.quarantineCount && !st.permanentBlocked) {
-      st.status = 'RETRY_LATER';
-      st.quarantineCount = 1;
-      st.migratedFromV20Blocked = true;
-      st.lastUpdated = new Date().toISOString();
-      appendHistory('AUTO_REQUEUE_V20_BLOCKED', {
-        module: name,
-        previousReason: st.blockReason || null
-      });
+      if (!dryRun) {
+        st.status = 'RETRY_LATER';
+        st.quarantineCount = 1;
+        st.migratedFromV20Blocked = true;
+        st.lastUpdated = new Date().toISOString();
+        appendHistory('AUTO_REQUEUE_V20_BLOCKED', {
+          module: name,
+          previousReason: st.blockReason || null
+        });
+      }
       promoted.push(name);
     }
   }
-  if (promoted.length > 0) {
+  if (!dryRun && promoted.length > 0) {
     writeJson(STATE_PATH, state);
   }
   return promoted;
 }
 
-function cmdStatus() {
+function cmdStatus(flags = {}) {
+  const dryRun = !flags.apply;
   const config = readJson(CONFIG_PATH, detectEnvironment());
   const modulesDoc = readJson(MODULES_PATH, { modules: [], deprecatedOldFiles: [] });
   const state = readJson(STATE_PATH, { modules: {} });
-  const promoted = autoPromoteLegacyBlocked(state);
-  const syncRes = syncLegacyUpstream(config, modulesDoc, state);
+  const promoted = autoPromoteLegacyBlocked(state, { dryRun });
+  const syncRes = syncLegacyUpstream(config, modulesDoc, state, null, { dryRun });
   const ledger = readJson(LEDGER_PATH, { fingerprints: {} });
   const cov = computeCoverage(config, modulesDoc);
 
-  console.log(`📊 迁移对账全局状态看板`);
+  console.log(`📊 迁移对账全局状态看板${dryRun ? '（只读预览，加 --apply 写入状态变更）' : ''}`);
   if (promoted.length > 0) {
-    console.log(`🔄 已自动将 ${promoted.length} 个 v2.0 遗留 BLOCKED 模块一次性迁入 RETRY_LATER 二刷队列: ${promoted.join(', ')}`);
+    console.log(
+      dryRun
+        ? `🔄 检测到 ${promoted.length} 个 v2.0 遗留 BLOCKED 模块可迁入 RETRY_LATER 二刷队列（传 --apply 执行）: ${promoted.join(', ')}`
+        : `🔄 已自动将 ${promoted.length} 个 v2.0 遗留 BLOCKED 模块一次性迁入 RETRY_LATER 二刷队列: ${promoted.join(', ')}`
+    );
   }
   if (syncRes.synced && syncRes.affectedModules?.length) {
-    console.log(`🆕 检测到老分支新增提交，已自动标记 ${syncRes.affectedModules.length} 个受影响模块待增量同步: ${syncRes.affectedModules.join(', ')}`);
+    console.log(
+      dryRun
+        ? `🆕 检测到老分支新增提交，待标记 ${syncRes.affectedModules.length} 个受影响模块（传 --apply 执行）: ${syncRes.affectedModules.join(', ')}`
+        : `🆕 检测到老分支新增提交，已自动标记 ${syncRes.affectedModules.length} 个受影响模块待增量同步: ${syncRes.affectedModules.join(', ')}`
+    );
+  }
+  if (syncRes.pendingBaselineInit) {
+    console.log(`ℹ️ 老分支水位线 lastLegacyHead 尚未初始化（传 --apply 写入 ${syncRes.legacyHead.slice(0, 7)}）。`);
   }
   console.log(`- 老分支文件覆盖率: ${cov.coveredLegacyCount}/${cov.totalLegacy} (${cov.totalLegacy ? Math.round((cov.coveredLegacyCount / cov.totalLegacy) * 100) : 0}%)`);
   if (cov.uncoveredNew.length > 0 || cov.ignoredNewCount > 0) {
@@ -1758,7 +1955,8 @@ function cmdStatus() {
   }
 }
 
-function computeNextAction() {
+function computeNextAction(flags = {}) {
+  const dryRun = Boolean(flags['dry-run']);
   if (!fs.existsSync(CONFIG_PATH)) {
     return { action: 'RUN_INIT', message: '尚未初始化 .parity/config.json，请先运行 init（支持 --round1-fixed 收编第一轮结果）。' };
   }
@@ -1766,7 +1964,7 @@ function computeNextAction() {
   const rules = readJson(RULES_PATH, DEFAULT_RULES);
   const modulesDoc = readJson(MODULES_PATH, { modules: [], deprecatedOldFiles: [] });
   const state = readJson(STATE_PATH, { modules: {} });
-  autoPromoteLegacyBlocked(state);
+  autoPromoteLegacyBlocked(state, { dryRun });
 
   // 1. Dirty workspace check
   const dirty = getDirtyWorkspaceFiles();
@@ -1798,7 +1996,7 @@ function computeNextAction() {
   }
 
   // 1.5. Detect upstream legacy branch updates automatically via lastLegacyHead watermark
-  syncLegacyUpstream(config, modulesDoc, state);
+  syncLegacyUpstream(config, modulesDoc, state, null, { dryRun });
 
   // 2. Project adaptation & 100% legacy file coverage gate
   const cov = computeCoverage(config, modulesDoc);
@@ -1893,19 +2091,21 @@ function computeNextAction() {
   }
 
   const blocked = mods.filter((m) => state.modules[m.name]?.status === 'BLOCKED').map((m) => m.name);
-  if (state.activeLegacySync) {
-    const completedSync = state.activeLegacySync;
-    config.lastLegacyHead = completedSync.toRev;
-    writeJson(CONFIG_PATH, config);
-    appendHistory('LEGACY_SYNC_COMPLETED', {
-      fromRev: completedSync.fromRev,
-      toRev: completedSync.toRev,
-      affectedModules: completedSync.affectedModules || []
-    });
-    delete state.activeLegacySync;
-    writeJson(STATE_PATH, state);
+  if (!dryRun) {
+    if (state.activeLegacySync) {
+      const completedSync = state.activeLegacySync;
+      config.lastLegacyHead = completedSync.toRev;
+      writeJson(CONFIG_PATH, config);
+      appendHistory('LEGACY_SYNC_COMPLETED', {
+        fromRev: completedSync.fromRev,
+        toRev: completedSync.toRev,
+        affectedModules: completedSync.affectedModules || []
+      });
+      delete state.activeLegacySync;
+      writeJson(STATE_PATH, state);
+    }
+    generateSummaryReport();
   }
-  generateSummaryReport();
   return {
     action: 'ALL_DONE',
     totalModules: mods.length,
@@ -1918,7 +2118,7 @@ function computeNextAction() {
 }
 
 function cmdNext(flags) {
-  const res = computeNextAction();
+  const res = computeNextAction(flags);
   if (flags.json) {
     console.log(JSON.stringify(res, null, 2));
     return;
@@ -2004,7 +2204,7 @@ function cmdAudit(modName) {
   });
 
   const recorded = loadDiagnosisJsonl(mod.name);
-  const pendingItems = diff.activeSuspects.filter((x) => !recorded.has(x.id));
+  const pendingItems = diff.activeSuspects.filter((x) => !findDiagnosisRecord(recorded, x));
   const tag = (x) => (x.inc ? '🔥**[老分支增量]** ' : '');
 
   const reportPath = path.join(PARITY_DIR, `${mod.name}-audit.md`);
@@ -2052,23 +2252,23 @@ function cmdAudit(modName) {
   if (diff.activeSuspects.length === 0) {
     state.modules[mod.name] = {
       ...(state.modules[mod.name] || {}),
-      status: 'VERIFIED',
+      status: 'FIXED',
+      zeroSuspectAudit: true,
       missingCount: 0,
       extraCount: 0,
       equivalentCount: diff.exempted.length,
       autoMatchedCount: diff.autoMatchedCount,
-      note: 'AST 与指纹账本 100% 匹配零疑点',
-      verifiedAt: new Date().toISOString(),
+      note: 'AST 与指纹账本 100% 匹配零疑点，待独立裁判 recheck 复审封板',
       lastUpdated: new Date().toISOString()
     };
     writeJson(STATE_PATH, state);
-    appendHistory('AUTO_VERIFIED', {
+    appendHistory('AUDIT_ZERO_SUSPECT_FIXED', {
       module: mod.name,
       layer: mod.layer || 1,
       autoMatched: diff.autoMatchedCount,
       ledgerExempted: diff.exempted.length
     });
-    console.log(`✅ [${mod.name}] 零待查疑点（自动匹配 ${diff.autoMatchedCount} + 账本免审 ${diff.exempted.length}），直接盖章 VERIFIED！`);
+    console.log(`✅ [${mod.name}] 零待查疑点（自动匹配 ${diff.autoMatchedCount} + 账本免审 ${diff.exempted.length}），已标记为 FIXED 等待独立裁判 RUN_RECHECK 复审封板。`);
     return;
   }
 
@@ -2104,39 +2304,85 @@ function cmdDiagnose(modName, flags) {
   const activeRunPath = path.join(PARITY_DIR, 'snapshots', `${modName}-active-audit.json`);
   const activeAudit = readJson(activeRunPath, { items: [] });
   const itemById = new Map(activeAudit.items.map((x) => [x.id, x]));
+  const itemByFp = new Map(activeAudit.items.filter((x) => x.fp).map((x) => [x.fp, x]));
+  const allowedDiffs = loadAllowedDiffs();
 
   const rawText = fs.readFileSync(path.resolve(CWD, inputFile), 'utf8').trim();
   let entries = [];
   if (rawText.startsWith('[')) {
-    entries = JSON.parse(rawText);
+    try {
+      const parsed = JSON.parse(rawText);
+      if (!Array.isArray(parsed)) throw new Error('JSON 根节点必须是数组');
+      entries = parsed;
+    } catch (err) {
+      console.error(`❌ 诊断 JSON 解析失败 (${inputFile}): ${err.message}`);
+      process.exit(2);
+    }
   } else {
-    entries = rawText.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+    const lines = rawText.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (!trimmed) continue;
+      try {
+        entries.push(JSON.parse(trimmed));
+      } catch (err) {
+        console.error(`❌ 诊断 JSONL 第 ${i + 1} 行解析失败 (${inputFile}): ${err.message}`);
+        process.exit(2);
+      }
+    }
   }
 
-  const validVerdicts = new Set(['MISSING', 'EXTRA', 'EQUIVALENT', 'ALLOWED_DIFF']);
+  const validated = [];
+  for (const e of entries) {
+    if (!e || typeof e !== 'object' || (!e.id && !e.fp) || !VALID_VERDICTS.has(e.verdict)) {
+      console.error(`❌ 条目格式非法（需含 id/fp 与 verdict ∈ MISSING|EXTRA|EQUIVALENT|ALLOWED_DIFF）: ${JSON.stringify(e)}`);
+      process.exit(2);
+    }
+    if (!e.evidence || String(e.evidence).trim().length < 3) {
+      console.error(`❌ 条目 [${e.id || e.fp}] 缺少代码位置证据 (evidence 字段必填文件:行号)`);
+      process.exit(2);
+    }
+    const srcItem = (e.fp && itemByFp.get(e.fp)) || (e.id && itemById.get(e.id)) || null;
+    if (!srcItem) {
+      console.error(`❌ 条目 [${e.id || e.fp}] 未匹配到当前模块 [${modName}] 的任何活跃疑点`);
+      process.exit(2);
+    }
+    let resolvedDiffId = null;
+    if (e.verdict === 'ALLOWED_DIFF') {
+      const candidateId =
+        (typeof e.diffId === 'string' && e.diffId.trim()) ||
+        (String(e.evidence).match(/\b(DIFF-\d+)\b/i)?.[1] || '');
+      const check = validateAllowedDiffId(candidateId, modName, allowedDiffs);
+      if (!check.ok) {
+        console.error(`❌ 条目 [${e.id || srcItem.id}] ALLOWED_DIFF 校验失败: ${check.error}`);
+        process.exit(2);
+      }
+      resolvedDiffId = check.diffId;
+    }
+    validated.push({ e, srcItem, resolvedDiffId });
+  }
+
   const jsonlPath = path.join(PARITY_DIR, 'diagnosis', `${modName}.jsonl`);
   ensureDir(path.dirname(jsonlPath));
   const ledger = readJson(LEDGER_PATH, { fingerprints: {} });
 
   let appended = 0;
-  for (const e of entries) {
-    if (!e.id || !validVerdicts.has(e.verdict)) {
-      console.error(`❌ 条目格式非法（需含 id 与 verdict ∈ MISSING|EXTRA|EQUIVALENT|ALLOWED_DIFF）: ${JSON.stringify(e)}`);
-      process.exit(2);
-    }
-    if (!e.evidence || String(e.evidence).trim().length < 3) {
-      console.error(`❌ 条目 [${e.id}] 缺少代码位置证据 (evidence 字段必填文件:行号)`);
-      process.exit(2);
-    }
-    fs.appendFileSync(jsonlPath, JSON.stringify({ ...e, recordedAt: new Date().toISOString() }) + '\n', 'utf8');
+  for (const { e, srcItem, resolvedDiffId } of validated) {
+    const rec = {
+      ...e,
+      fp: srcItem.fp,
+      ...(resolvedDiffId ? { diffId: resolvedDiffId } : {}),
+      recordedAt: new Date().toISOString()
+    };
+    fs.appendFileSync(jsonlPath, JSON.stringify(rec) + '\n', 'utf8');
     appended++;
 
-    const srcItem = itemById.get(e.id);
-    if (srcItem && (e.verdict === 'EQUIVALENT' || e.verdict === 'ALLOWED_DIFF')) {
+    if (e.verdict === 'EQUIVALENT' || e.verdict === 'ALLOWED_DIFF') {
       ledger.fingerprints[srcItem.fp] = {
         verdict: e.verdict,
         module: modName,
         evidence: e.evidence,
+        ...(resolvedDiffId ? { diffId: resolvedDiffId } : {}),
         updatedAt: new Date().toISOString()
       };
     }
@@ -2155,7 +2401,7 @@ function cmdVerifyDiagnosis(modName) {
   const activeAudit = readJson(activeRunPath, { items: [] });
   const recorded = loadDiagnosisJsonl(modName);
 
-  const missingIds = activeAudit.items.map((x) => x.id).filter((id) => !recorded.has(id));
+  const missingIds = activeAudit.items.filter((x) => !findDiagnosisRecord(recorded, x)).map((x) => x.id);
   if (missingIds.length > 0) {
     console.error(`❌ 诊断覆盖率未达 100%！仍有 ${missingIds.length}/${activeAudit.items.length} 条疑点 ID 未提交结论:`);
     console.error(`   缺失 ID: ${missingIds.join(', ')}`);
@@ -2164,7 +2410,11 @@ function cmdVerifyDiagnosis(modName) {
 
   const byVerdict = { MISSING: [], EXTRA: [], EQUIVALENT: [], ALLOWED_DIFF: [] };
   for (const item of activeAudit.items) {
-    const rec = recorded.get(item.id);
+    const rec = findDiagnosisRecord(recorded, item);
+    if (!rec || !VALID_VERDICTS.has(rec.verdict)) {
+      console.error(`❌ 条目 [${item.id}] 的诊断结论 verdict 非法: ${JSON.stringify(rec?.verdict)}`);
+      process.exit(2);
+    }
     byVerdict[rec.verdict].push({ item, rec });
   }
 
@@ -2195,12 +2445,12 @@ function cmdVerifyDiagnosis(modName) {
   const needsCodeFix = byVerdict.MISSING.length + byVerdict.EXTRA.length > 0;
   state.modules[modName] = {
     ...(state.modules[modName] || {}),
-    status: needsCodeFix ? 'AUDITED' : 'VERIFIED',
+    status: needsCodeFix ? 'AUDITED' : 'FIXED',
+    needsCodeFix,
     missingCount: byVerdict.MISSING.length,
     extraCount: byVerdict.EXTRA.length,
     equivalentCount: byVerdict.EQUIVALENT.length,
     allowedDiffCount: byVerdict.ALLOWED_DIFF.length,
-    ...(needsCodeFix ? {} : { verifiedAt: new Date().toISOString() }),
     lastUpdated: new Date().toISOString()
   };
   writeJson(STATE_PATH, state);
@@ -2215,7 +2465,152 @@ function cmdVerifyDiagnosis(modName) {
   });
 
   console.log(`✅ [${modName}] 100% 疑点 ID 核销校验通过 -> ${diagMdPath}`);
-  console.log(`   状态流转: ${needsCodeFix ? `AUDITED (待修 MISSING:${byVerdict.MISSING.length}, EXTRA:${byVerdict.EXTRA.length})` : 'VERIFIED (零差异直接封板)'}`);
+  console.log(
+    `   状态流转: ${
+      needsCodeFix
+        ? `AUDITED (待修 MISSING:${byVerdict.MISSING.length}, EXTRA:${byVerdict.EXTRA.length})`
+        : 'FIXED (全量等价/豁免，待独立裁判 RUN_RECHECK 复审封板)'
+    }`
+  );
+}
+
+const SHELL_METACHAR_RE = /[;&|^()<>%!`\r\n]|\$\(/;
+
+function tokenizeCommand(cmdStr) {
+  const tokens = [];
+  let cur = '';
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < cmdStr.length; i++) {
+    const ch = cmdStr[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = '';
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (quote) throw makeCliError('测试命令存在未闭合引号', 1);
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function stripAnsiCodes(str) {
+  return String(str || '').replace(/\x1b\[[0-9;]*m/g, '');
+}
+
+function parsePassedTestCount(outputText) {
+  const clean = stripAnsiCodes(outputText);
+  const patterns = [
+    /Tests:\s*.*?\b(\d+)\s+passed\b/i,
+    /\bTests\s+.*?\b(\d+)\s+passed\b/i,
+    /\bPassed\s+(\d+)\s+tests?\b/i,
+    /test files?\s*\|\s*(\d+)\s+passed\b/i,
+    /^(?:#|ℹ)\s*pass\s+(\d+)\b/im,
+    /\b(\d+)\s+passing\b/i
+  ];
+  for (const re of patterns) {
+    const m = clean.match(re);
+    if (m) return Number(m[1]);
+  }
+  return 0;
+}
+
+function cmdRunTests(modName, flags = {}, passthrough = []) {
+  requireModule(modName);
+  let argv = [];
+  if (Array.isArray(passthrough) && passthrough.length > 0) {
+    argv = [...passthrough];
+  } else if (typeof flags.cmd === 'string' && flags.cmd.trim()) {
+    if (SHELL_METACHAR_RE.test(flags.cmd)) {
+      throw makeCliError('拒绝执行含 shell 元字符的 --cmd 命令（禁止 ; & | ^ ( ) < > % ! ` $( 换行）', 1);
+    }
+    argv = tokenizeCommand(flags.cmd.trim());
+  } else {
+    throw makeCliError("用法: parity.mjs run-tests <module> --cmd '<command>' 或 parity.mjs run-tests <module> -- <argv...>", 1);
+  }
+  if (argv.length === 0) {
+    throw makeCliError('测试命令不能为空', 1);
+  }
+
+  let bin = argv[0];
+  let args = argv.slice(1);
+  const needsWinCmdWrap =
+    process.platform === 'win32' && /\.(cmd|bat)$|^(npm|npx)$/i.test(bin);
+  if (needsWinCmdWrap) {
+    for (const tok of argv) {
+      if (SHELL_METACHAR_RE.test(tok)) {
+        throw makeCliError('拒绝在 Windows ComSpec 中传递含 shell 元字符的参数', 1);
+      }
+    }
+    const comSpec = process.env.ComSpec || 'cmd.exe';
+    args = ['/d', '/s', '/c', bin, ...args];
+    bin = comSpec;
+  }
+
+  const res = spawnSync(bin, args, {
+    cwd: CWD,
+    shell: false,
+    encoding: 'utf8',
+    maxBuffer: 20 * 1024 * 1024
+  });
+  if (res.error) {
+    throw makeCliError(`执行测试命令失败: ${res.error.message}`, 1);
+  }
+  const stdout = res.stdout || '';
+  const stderr = res.stderr || '';
+  if (stdout) process.stdout.write(stdout);
+  if (stderr) process.stderr.write(stderr);
+
+  const exitCode = typeof res.status === 'number' ? res.status : 1;
+  const passedCount = parsePassedTestCount(`${stdout}\n${stderr}`);
+  const head = tryGit(['rev-parse', 'HEAD']) || null;
+  const receiptPath = path.join(PARITY_DIR, 'snapshots', `${modName}-test-receipt.json`);
+  const receipt = {
+    module: modName,
+    head,
+    command: argv.join(' '),
+    exitCode,
+    passedCount,
+    ranAt: new Date().toISOString()
+  };
+  writeJson(receiptPath, receipt);
+  appendHistory('TEST_RECEIPT_RECORDED', {
+    module: modName,
+    head,
+    exitCode,
+    passedCount
+  });
+
+  if (exitCode !== 0) {
+    console.error(`❌ [${modName}] 测试命令退出码非零 (${exitCode})，回执已写入 ${receiptPath}`);
+    process.exit(exitCode);
+  }
+  if (passedCount === 0) {
+    console.error(`❌ [${modName}] 未检测到通过的测试用例 (passedCount=0)，回执已写入 ${receiptPath}`);
+    process.exit(2);
+  }
+  console.log(`✅ [${modName}] 测试通过 (${passedCount} passed)，回执已写入 .parity/snapshots/${modName}-test-receipt.json`);
 }
 
 function cmdStartFix(modName) {
@@ -2425,25 +2820,61 @@ function cmdMarkVerified(modName, flags = {}) {
     process.exit(2);
   }
 
+  const config = readJson(CONFIG_PATH, detectEnvironment());
   const state = readJson(STATE_PATH, { modules: {} });
   const prevState = state.modules[modName] || {};
+  if (prevState.status !== 'FIXED') {
+    console.error(`❌ [${modName}] 当前状态为 [${prevState.status || 'PENDING'}]，mark-verified 硬要求状态必须为 FIXED。`);
+    process.exit(2);
+  }
+
   const currentHead = tryGit(['rev-parse', 'HEAD']) || null;
   const recheckSnapPath = path.join(PARITY_DIR, 'snapshots', `${modName}-active-recheck.json`);
-  const hasRecheckSnap = fs.existsSync(recheckSnapPath);
-
-  if (prevState.status === 'FIXED' && !hasRecheckSnap) {
+  if (!fs.existsSync(recheckSnapPath)) {
     console.error(`❌ 尚未找到 [${modName}] 的 recheck 快照，请先运行 parity.mjs recheck ${modName}。`);
     process.exit(2);
   }
 
   const recheckSnap = readJson(recheckSnapPath, { items: [], newlyIntroduced: [], residualUnresolved: [] });
-  if (prevState.status === 'FIXED' && recheckSnap.head && currentHead && recheckSnap.head !== currentHead) {
-    console.error(`❌ [${modName}] 的 recheck 快照已过期（快照 HEAD: ${recheckSnap.head.slice(0, 7)}，当前 HEAD: ${currentHead.slice(0, 7)}），请重新运行 parity.mjs recheck ${modName}。`);
+  if (currentHead && (!recheckSnap.head || recheckSnap.head !== currentHead)) {
+    console.error(`❌ [${modName}] 的 recheck 快照已过期（快照 HEAD: ${recheckSnap.head ? recheckSnap.head.slice(0, 7) : 'missing'}，当前 HEAD: ${currentHead.slice(0, 7)}），请重新运行 parity.mjs recheck ${modName}。`);
     process.exit(2);
+  }
+
+  if (config.unitTest?.framework && config.unitTest.framework !== 'none') {
+    const receiptPath = flags['test-receipt']
+      ? path.resolve(CWD, flags['test-receipt'])
+      : path.join(PARITY_DIR, 'snapshots', `${modName}-test-receipt.json`);
+    if (!fs.existsSync(receiptPath)) {
+      console.error(`❌ [${modName}] 缺少单测执行回执 (${receiptPath})，请先运行 parity.mjs run-tests ${modName} --cmd '<test-cmd>'。`);
+      process.exit(2);
+    }
+    const receipt = readJson(receiptPath, {});
+    if (
+      receipt.module !== modName ||
+      (currentHead && receipt.head !== currentHead) ||
+      receipt.exitCode !== 0 ||
+      !(typeof receipt.passedCount === 'number' && receipt.passedCount > 0)
+    ) {
+      console.error(
+        `❌ [${modName}] 单测回执校验失败: module=${receipt.module}, head=${receipt.head || 'missing'} (期望 ${currentHead || 'any'}), exitCode=${receipt.exitCode}, passedCount=${receipt.passedCount}`
+      );
+      process.exit(2);
+    }
   }
 
   const newlyIntro = recheckSnap.newlyIntroduced || [];
   const ackNew = typeof flags['ack-new'] === 'string' ? flags['ack-new'].trim() : '';
+  const explicitDiffId = typeof flags['diff-id'] === 'string' ? flags['diff-id'].trim() : '';
+  if (explicitDiffId || /\bALLOWED_DIFF\b/i.test(ackNew)) {
+    const candidateDiffId = explicitDiffId || (ackNew.match(/\b(DIFF-\d+)\b/i)?.[1] || '');
+    const check = validateAllowedDiffId(candidateDiffId, modName, loadAllowedDiffs());
+    if (!check.ok) {
+      console.error(`❌ [${modName}] ALLOWED_DIFF 白名单校验失败: ${check.error}`);
+      process.exit(2);
+    }
+  }
+
   if (newlyIntro.length > 0 && ackNew.length < 3) {
     const ids = newlyIntro.map((x) => x.id).join(', ');
     console.error(`❌ recheck 检测到 ${newlyIntro.length} 处修复后新冒出的差异 (${ids})；若确认为老分支等价实现或已豁免，请传 --ack-new '<具体原因与证据>'，否则请运行 reopen 打回补修。`);
@@ -2523,8 +2954,8 @@ function cmdReopen(modName, flags) {
   const attempts = (prev.reopenAttempts || 0) + 1;
 
   if (attempts > 2) {
-    console.warn(`⚠️ [${modName}] 已连续打回超过 2 次，自动转为隔离阻塞 (quarantine) 防止死循环。`);
-    cmdQuarantine(modName, { reason: `连续 ${attempts} 次未通过交叉验证: ${reason}` });
+    console.warn(`⚠️ [${modName}] 已连续打回超过 2 次，自动转为永久隔离阻塞 (BLOCKED) 防止死循环。`);
+    cmdQuarantine(modName, { reason: `连续 ${attempts} 次未通过交叉验证: ${reason}`, permanent: true });
     return;
   }
 
@@ -2567,39 +2998,63 @@ function cmdQuarantine(modName, flags) {
   const trackedModified = allDirty.filter((d) => d.status !== '??' && d.status[0] !== 'A');
   const untrackedOnly = allDirty.filter((d) => d.status === '??');
 
+  const trackedPathsSet = new Set();
+  const renameDestToRemove = [];
+  for (const d of trackedModified) {
+    if (d.origPath) {
+      trackedPathsSet.add(d.origPath);
+      trackedPathsSet.add(d.path);
+      if (d.path !== d.origPath) renameDestToRemove.push(d.path);
+    } else {
+      trackedPathsSet.add(d.path);
+    }
+  }
+  const trackedPaths = [...trackedPathsSet];
+
+  const patchAbs = path.join(QUARANTINE_DIR, `${modName}.patch`);
+  const patchTmp = `${patchAbs}.new`;
   let savedPatch = null;
-  if (trackedModified.length > 0) {
-    const trackedPaths = trackedModified.map((d) => d.path);
-    const diffPatch = tryGit(['diff', 'HEAD', '--', ...trackedPaths]);
+  if (trackedPaths.length > 0) {
+    const diffPatch = requireGit(['diff', 'HEAD', '--', ...trackedPaths]);
     if (diffPatch) {
-      const patchAbs = path.join(QUARANTINE_DIR, `${modName}.patch`);
-      fs.writeFileSync(patchAbs, diffPatch + '\n', 'utf8');
+      fs.writeFileSync(patchTmp, diffPatch + '\n', 'utf8');
+      fs.renameSync(patchTmp, patchAbs);
       savedPatch = `.parity/quarantine/${modName}.patch`;
     }
-    tryGit(['reset', 'HEAD', '--', ...trackedPaths]);
-    tryGit(['checkout', '--', ...trackedPaths]);
-  }
-
-  if (stagedNew.length > 0) {
-    tryGit(['reset', 'HEAD', '--', ...stagedNew.map((d) => d.path)]);
   }
 
   const allUntracked = [...stagedNew, ...untrackedOnly];
+  const backupRoot = path.join(QUARANTINE_DIR, `${modName}-untracked`);
+  const backupNew = `${backupRoot}.new`;
+  const backupOld = `${backupRoot}.old`;
   let savedUntrackedDir = null;
   if (allUntracked.length > 0) {
-    const backupRoot = path.join(QUARANTINE_DIR, `${modName}-untracked`);
-    fs.rmSync(backupRoot, { recursive: true, force: true });
-    ensureDir(backupRoot);
-    for (const u of allUntracked) {
-      const absSrc = path.resolve(CWD, u.path);
-      const absDest = path.join(backupRoot, u.path);
-      if (fs.existsSync(absSrc)) {
-        ensureDir(path.dirname(absDest));
-        fs.cpSync(absSrc, absDest, { recursive: true });
-        fs.rmSync(absSrc, { recursive: true, force: true });
+    fs.rmSync(backupNew, { recursive: true, force: true });
+    ensureDir(backupNew);
+    try {
+      for (const u of allUntracked) {
+        const absSrc = path.resolve(CWD, u.path);
+        const absDest = path.join(backupNew, u.path);
+        if (fs.existsSync(absSrc)) {
+          ensureDir(path.dirname(absDest));
+          fs.cpSync(absSrc, absDest, { recursive: true });
+        }
       }
+      fs.rmSync(backupOld, { recursive: true, force: true });
+      const hadOldBackup = fs.existsSync(backupRoot);
+      if (hadOldBackup) fs.renameSync(backupRoot, backupOld);
+      try {
+        fs.renameSync(backupNew, backupRoot);
+      } catch (swapErr) {
+        if (hadOldBackup && fs.existsSync(backupOld)) fs.renameSync(backupOld, backupRoot);
+        throw swapErr;
+      }
+      fs.rmSync(backupOld, { recursive: true, force: true });
+      savedUntrackedDir = `.parity/quarantine/${modName}-untracked`;
+    } catch (err) {
+      fs.rmSync(backupNew, { recursive: true, force: true });
+      throw err;
     }
-    savedUntrackedDir = `.parity/quarantine/${modName}-untracked`;
   }
 
   // Stale patch & untracked backup hygiene
@@ -2608,8 +3063,6 @@ function cmdQuarantine(modName, flags) {
     const prevPatchAbs = path.resolve(CWD, prev.patchFile);
     if (fs.existsSync(prevPatchAbs) && tryGit(['apply', '--check', prevPatchAbs]) !== null) {
       effectivePatchFile = prev.patchFile;
-    } else if (fs.existsSync(prevPatchAbs)) {
-      fs.rmSync(prevPatchAbs, { force: true });
     }
   }
 
@@ -2621,8 +3074,6 @@ function cmdQuarantine(modName, flags) {
       const hasUntrackedEntry = relFiles.some((rel) => tryGit(['ls-files', '--error-unmatch', rel]) === null);
       if (hasUntrackedEntry) {
         effectiveUntrackedDir = prev.untrackedBackupDir;
-      } else {
-        fs.rmSync(prevDirAbs, { recursive: true, force: true });
       }
     }
   }
@@ -2630,36 +3081,86 @@ function cmdQuarantine(modName, flags) {
   const currentHead = tryGit(['rev-parse', 'HEAD']) || null;
   const resetBaseHead = !prev.baseHeadBeforeFix || prev.baseHeadBeforeFix === currentHead;
   const isAuthBlocked = Boolean(flags['auth-blocked']);
+  const rolledBackFiles = allDirty.map((d) => d.path);
+
+  const qCount = isAuthBlocked ? prev.quarantineCount || 1 : (prev.quarantineCount || 0) + 1;
+  const isFinalBlocked = !isAuthBlocked && (Boolean(flags.permanent) || qCount >= 2);
+  const nextStatus = isAuthBlocked ? 'RETRY_LATER' : isFinalBlocked ? 'BLOCKED' : 'RETRY_LATER';
+
+  const blockHistory = [
+    ...(prev.blockHistory || []),
+    {
+      attempt: qCount,
+      status: nextStatus,
+      ...(isAuthBlocked ? { authBlocked: true } : {}),
+      reason,
+      at: new Date().toISOString()
+    }
+  ];
+
+  // Persist state.json atomically BEFORE destructive git reset/checkout/rmSync
+  state.modules[modName] = {
+    ...prev,
+    status: nextStatus,
+    quarantineCount: qCount,
+    permanentBlocked: isAuthBlocked ? false : Boolean(flags.permanent),
+    authBlocked: isAuthBlocked,
+    blockReason: reason,
+    blockHistory,
+    patchFile: effectivePatchFile,
+    untrackedBackupDir: effectiveUntrackedDir,
+    rolledBackFiles,
+    preFixDirtyFiles: null,
+    ...(resetBaseHead ? { baseHeadBeforeFix: null } : {}),
+    lastUpdated: new Date().toISOString()
+  };
+  writeJson(STATE_PATH, state);
+
+  // Destructive workspace rollback (uses requireGit so failures are never swallowed)
+  if (trackedPaths.length > 0) {
+    requireGit(['reset', 'HEAD', '--', ...trackedPaths]);
+    const headTrackedOut = requireGit(['ls-tree', '--name-only', 'HEAD', '--', ...trackedPaths]);
+    const headTracked = headTrackedOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    if (headTracked.length > 0) {
+      requireGit(['checkout', 'HEAD', '--', ...headTracked]);
+    }
+    const headSet = new Set(headTracked);
+    for (const relDest of renameDestToRemove) {
+      if (!headSet.has(relDest)) {
+        fs.rmSync(path.resolve(CWD, relDest), { recursive: true, force: true });
+      }
+    }
+  }
+
+  if (stagedNew.length > 0) {
+    requireGit(['reset', 'HEAD', '--', ...stagedNew.map((d) => d.path)]);
+  }
+
+  for (const u of allUntracked) {
+    const absSrc = path.resolve(CWD, u.path);
+    if (fs.existsSync(absSrc)) {
+      fs.rmSync(absSrc, { recursive: true, force: true });
+    }
+  }
+
+  // Clean up truly stale backups only after rollback succeeded
+  if (!savedPatch && !effectivePatchFile && prev.patchFile) {
+    const prevPatchAbs = path.resolve(CWD, prev.patchFile);
+    if (fs.existsSync(prevPatchAbs)) fs.rmSync(prevPatchAbs, { force: true });
+  }
+  if (!savedUntrackedDir && !effectiveUntrackedDir && prev.untrackedBackupDir) {
+    const prevDirAbs = path.resolve(CWD, prev.untrackedBackupDir);
+    if (fs.existsSync(prevDirAbs)) fs.rmSync(prevDirAbs, { recursive: true, force: true });
+  }
 
   if (isAuthBlocked) {
-    const attemptNum = prev.quarantineCount || 1;
-    const blockHistory = [
-      ...(prev.blockHistory || []),
-      { attempt: attemptNum, status: 'RETRY_LATER', authBlocked: true, reason, at: new Date().toISOString() }
-    ];
-    state.modules[modName] = {
-      ...prev,
-      status: 'RETRY_LATER',
-      quarantineCount: attemptNum,
-      permanentBlocked: false,
-      authBlocked: true,
-      blockReason: reason,
-      blockHistory,
-      patchFile: effectivePatchFile,
-      untrackedBackupDir: effectiveUntrackedDir,
-      rolledBackFiles: allDirty.map((d) => d.path),
-      preFixDirtyFiles: null,
-      ...(resetBaseHead ? { baseHeadBeforeFix: null } : {}),
-      lastUpdated: new Date().toISOString()
-    };
-    writeJson(STATE_PATH, state);
     appendHistory('AUTH_BLOCKED_DEFERRED', {
       module: modName,
-      attempt: attemptNum,
+      attempt: qCount,
       patchFile: effectivePatchFile,
       untrackedBackupDir: effectiveUntrackedDir,
       reason,
-      rolledBackFiles: allDirty.map((d) => d.path)
+      rolledBackFiles
     });
     const modulesDoc = readJson(MODULES_PATH, { modules: [], deprecatedOldFiles: [], ignoredNewFiles: [] });
     syncBlockedReport(state, modulesDoc);
@@ -2669,32 +3170,6 @@ function cmdQuarantine(modName, flags) {
     return;
   }
 
-  const qCount = (prev.quarantineCount || 0) + 1;
-  const isFinalBlocked = Boolean(flags.permanent) || qCount >= 2;
-  const nextStatus = isFinalBlocked ? 'BLOCKED' : 'RETRY_LATER';
-
-  const blockHistory = [
-    ...(prev.blockHistory || []),
-    { attempt: qCount, status: nextStatus, reason, at: new Date().toISOString() }
-  ];
-
-  state.modules[modName] = {
-    ...prev,
-    status: nextStatus,
-    quarantineCount: qCount,
-    permanentBlocked: Boolean(flags.permanent),
-    authBlocked: false,
-    blockReason: reason,
-    blockHistory,
-    patchFile: effectivePatchFile,
-    untrackedBackupDir: effectiveUntrackedDir,
-    rolledBackFiles: allDirty.map((d) => d.path),
-    preFixDirtyFiles: null,
-    ...(resetBaseHead ? { baseHeadBeforeFix: null } : {}),
-    lastUpdated: new Date().toISOString()
-  };
-  writeJson(STATE_PATH, state);
-
   appendHistory(isFinalBlocked ? 'QUARANTINED_FINAL' : 'DEFERRED_FOR_RETRY', {
     module: modName,
     attempt: qCount,
@@ -2702,7 +3177,7 @@ function cmdQuarantine(modName, flags) {
     patchFile: effectivePatchFile,
     untrackedBackupDir: effectiveUntrackedDir,
     reason,
-    rolledBackFiles: allDirty.map((d) => d.path)
+    rolledBackFiles
   });
 
   const modulesDoc = readJson(MODULES_PATH, { modules: [], deprecatedOldFiles: [], ignoredNewFiles: [] });
@@ -2860,7 +3335,7 @@ function cmdUnblockPlan(flags) {
     if (
       patchFile ||
       untrackedBackupDir ||
-      /hook|commit-msg|403|vs403463|entra|sso|auth|sc\s*cli|条件访问|鉴权/i.test(reasonBlob)
+      /hook|commit-msg|(?<![:\d])(?:401|403)(?![:\d])|idp|oidc|sso|auth|(?:auth|access|id|bearer)[ _-]?token|条件访问|鉴权/i.test(reasonBlob)
     ) {
       queues.ENV_OR_HOOK_WITH_PATCH.push(entry);
     } else if (/模块外|out-of-module|jest|vitest|tsc|type|setup|spec\.|test\.|\bF[1-9]\b|单测|类型/i.test(reasonBlob)) {
@@ -2907,11 +3382,31 @@ function cmdUnblockPlan(flags) {
   console.log(`- 队列 3 [DEEP_LOGIC]: ${queues.DEEP_LOGIC.map((x) => x.name).join(', ') || '无'}`);
 }
 
-function cmdRestorePatch(modName) {
+function cmdRestorePatch(modName, flags = {}) {
   requireModule(modName);
   const patchAbs = path.join(QUARANTINE_DIR, `${modName}.patch`);
   const backupRoot = path.join(QUARANTINE_DIR, `${modName}-untracked`);
   let restoredSomething = false;
+
+  // Check for conflicting untracked destination files BEFORE mutating workspace
+  if (fs.existsSync(backupRoot) && !flags.force) {
+    const conflicts = [];
+    for (const rel of collectFilesRecursive(backupRoot)) {
+      const srcAbs = path.join(backupRoot, rel);
+      const destAbs = path.resolve(CWD, rel);
+      if (fs.existsSync(destAbs)) {
+        const srcBuf = fs.readFileSync(srcAbs);
+        const destBuf = fs.readFileSync(destAbs);
+        if (!srcBuf.equals(destBuf)) conflicts.push(rel);
+      }
+    }
+    if (conflicts.length > 0) {
+      console.error(`❌ 恢复未跟踪备份存在文件冲突（目标文件已存在且内容不同），已中止避免静默覆盖:`);
+      for (const c of conflicts) console.error(`   - ${c}`);
+      console.error(`   如需强制覆盖，请追加 --force 参数。`);
+      process.exit(3);
+    }
+  }
 
   if (fs.existsSync(patchAbs)) {
     if (tryGit(['apply', '--reverse', '--check', patchAbs]) !== null) {
@@ -3116,6 +3611,201 @@ function cmdSyncLegacy(flags) {
   console.log('   下一步：新开对话发 /parity-auto 即可自动增量同步受影响模块。');
 }
 
+const SENSITIVE_KEY_EXACT_RE =
+  /^(?:authorization|cookie|set-cookie|x-auth-token|x-csrf-token|x-xsrf-token|password|passwd|secret|token|access_token|refresh_token|id_token|apikey|api_key)$/i;
+const SENSITIVE_KEY_BROAD_RE =
+  /(?:authorization|cookie|set-cookie|x-auth-token|x-csrf-token|x-xsrf-token|password|passwd|secret|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|token)/i;
+
+function isSensitiveKey(key) {
+  const k = String(key || '').trim();
+  return SENSITIVE_KEY_EXACT_RE.test(k) || SENSITIVE_KEY_BROAD_RE.test(k);
+}
+
+function extractMultipartBoundary(contentType, rawBody) {
+  if (contentType) {
+    const m = String(contentType).match(
+      /(?:^|;)\s*boundary\s*=\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;"'\r\n]+))/i
+    );
+    const declared = (m?.[1] || m?.[2] || m?.[3] || '').trim();
+    if (declared) return declared;
+  }
+  if (rawBody) {
+    const leadMatch = String(rawBody).match(/^(?:[ \t]*\r?\n)*--([^\r\n]+?)[ \t]*(?:\r?\n|$)/);
+    const candidate = (leadMatch?.[1] || '').trim();
+    if (candidate && !candidate.endsWith('--')) return candidate;
+  }
+  return null;
+}
+
+function redactPlainSensitiveText(raw) {
+  if (raw === null || raw === undefined) return '';
+  const kvKey =
+    '[A-Za-z0-9_.-]*(?:authorization|set-cookie|cookie|x-auth-token|x-csrf-token|x-xsrf-token|password|passwd|secret|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|token)[A-Za-z0-9_.-]*';
+  const quotedKvRe = new RegExp(`(['"]?)\\b(${kvKey})\\1(\\s*[:=]\\s*)(['"])(?:\\\\.|(?!\\4)[^\\\\])*\\4`, 'gi');
+  const unquotedKvRe = new RegExp(
+    `\\b(${kvKey})(\\s*[:=]\\s*)(?!['"]|\\[REDACTED\\]|Bearer\\s+\\[REDACTED\\])[^\\s,;)}\\]&"']+`,
+    'gi'
+  );
+  return String(raw)
+    .replace(/\bBearer\s+[^\s'",;)}\]]+/gi, 'Bearer [REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b/g, '[REDACTED]')
+    .replace(quotedKvRe, '$1$2$1$3$4[REDACTED]$4')
+    .replace(
+      /(^|[ \t])(authorization|set-cookie|cookie|x-auth-token|x-csrf-token|x-xsrf-token)(\s*:\s*)(?!['"])([^\r\n'"]+)/gim,
+      (_m, lead, key, sep, val) => {
+        const trimmed = val.trim();
+        if (/^Bearer\s+\[REDACTED\]$/i.test(trimmed)) return `${lead}${key}${sep}Bearer [REDACTED]`;
+        return `${lead}${key}${sep}[REDACTED]`;
+      }
+    )
+    .replace(unquotedKvRe, '$1$2[REDACTED]');
+}
+
+function parseMultipartPartHeaders(headerBlock, strict = false) {
+  const lines = String(headerBlock || '').split(/\r?\n/);
+  const unfolded = [];
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    if (/^[ \t]+/.test(line) && unfolded.length > 0) {
+      unfolded[unfolded.length - 1] += ` ${line.trim()}`;
+    } else {
+      unfolded.push(line);
+    }
+  }
+  let contentType = '';
+  let dispositionName = '';
+  const sanitizedLines = [];
+  for (const line of unfolded) {
+    const colonIdx = line.indexOf(':');
+    if (colonIdx === -1) {
+      if (strict) throw new Error(`Malformed multipart part header: ${line.slice(0, 80)}`);
+      sanitizedLines.push(redactPlainSensitiveText(line));
+      continue;
+    }
+    const headerName = line.slice(0, colonIdx).trim();
+    if (!/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(headerName)) {
+      if (strict) throw new Error(`Malformed multipart header name: ${headerName.slice(0, 80)}`);
+      sanitizedLines.push(redactPlainSensitiveText(line));
+      continue;
+    }
+    const headerValue = line.slice(colonIdx + 1).trim();
+    const lowerName = headerName.toLowerCase();
+    if (lowerName === 'content-type') {
+      contentType = headerValue;
+    } else if (lowerName === 'content-disposition') {
+      const nameMatch = headerValue.match(/\bname\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\s\r\n]+))/i);
+      dispositionName = (nameMatch?.[1] ?? nameMatch?.[2] ?? nameMatch?.[3] ?? '').trim();
+    }
+    const safeVal = isSensitiveKey(headerName) ? '[REDACTED]' : redactPlainSensitiveText(headerValue);
+    sanitizedLines.push(`${headerName}: ${safeVal}`);
+  }
+  const eol = String(headerBlock || '').includes('\r\n') ? '\r\n' : '\n';
+  return { headersText: sanitizedLines.join(eol), contentType, dispositionName };
+}
+
+function redactMultipartText(raw, contentType = undefined, opts = {}) {
+  if (raw === null || raw === undefined) return '';
+  const strict = Boolean(opts.strict);
+  const depth = opts.depth ?? 0;
+  const maxDepth = opts.maxDepth ?? 8;
+  if (depth > maxDepth) {
+    throw new Error(`Multipart nesting exceeded max depth (${maxDepth})`);
+  }
+  const text = String(raw);
+  const boundary = extractMultipartBoundary(contentType, text);
+  if (!boundary) {
+    if (strict) throw new Error('Multipart payload missing declared boundary');
+    return redactPlainSensitiveText(text);
+  }
+  const delimRe = new RegExp(`(^|\\r?\\n)(--${escapeRegExp(boundary)}(--)?[ \\t]*)(?=\\r?\\n|$)`, 'g');
+  const openMatches = [];
+  let closingMatch = null;
+  let m;
+  while ((m = delimRe.exec(text)) !== null) {
+    const entry = { start: m.index, end: m.index + m[0].length, lead: m[1], marker: m[2] };
+    if (m[3] === '--') {
+      closingMatch = entry;
+      break;
+    }
+    openMatches.push(entry);
+  }
+  if (openMatches.length === 0 || !closingMatch) {
+    if (strict) throw new Error(`Multipart payload missing opening or closing boundary (${boundary})`);
+    return redactPlainSensitiveText(text);
+  }
+  const parts = [];
+  const preamble = text.slice(0, openMatches[0].start);
+  if (preamble) parts.push(redactPlainSensitiveText(preamble));
+  for (let i = 0; i < openMatches.length; i++) {
+    const cur = openMatches[i];
+    const next = i + 1 < openMatches.length ? openMatches[i + 1] : closingMatch;
+    parts.push(`${cur.lead}${cur.marker}`);
+    const afterMarker = text.slice(cur.end, next.start);
+    const lbMatch = afterMarker.match(/^(\r?\n)/);
+    if (!lbMatch) {
+      if (strict) throw new Error(`Malformed multipart part after boundary (${boundary})`);
+      parts.push(redactPlainSensitiveText(afterMarker));
+      continue;
+    }
+    const openEol = lbMatch[1];
+    const partRaw = afterMarker.slice(openEol.length);
+    const sepMatch = partRaw.match(/\r?\n\r?\n/);
+    if (!sepMatch || sepMatch.index === undefined) {
+      if (strict) throw new Error(`Malformed multipart part missing header/body separator (${boundary})`);
+      parts.push(`${openEol}${redactPlainSensitiveText(partRaw)}`);
+      continue;
+    }
+    const headerBlock = partRaw.slice(0, sepMatch.index);
+    const sep = sepMatch[0];
+    const partBody = partRaw.slice(sepMatch.index + sep.length);
+    const parsedHeaders = parseMultipartPartHeaders(headerBlock, strict);
+    let safeBody;
+    if (isSensitiveKey(parsedHeaders.dispositionName)) {
+      safeBody = '[REDACTED]';
+    } else if (/^multipart\//i.test(parsedHeaders.contentType.trim())) {
+      safeBody = redactMultipartText(partBody, parsedHeaders.contentType, {
+        strict,
+        depth: depth + 1,
+        maxDepth
+      });
+    } else {
+      safeBody = redactPlainSensitiveText(partBody);
+    }
+    parts.push(`${openEol}${parsedHeaders.headersText}${sep}${safeBody}`);
+  }
+  parts.push(`${closingMatch.lead}${closingMatch.marker}`);
+  const epilogue = text.slice(closingMatch.end);
+  if (epilogue) parts.push(redactPlainSensitiveText(epilogue));
+  return parts.join('');
+}
+
+function redactSensitiveText(raw) {
+  if (raw === null || raw === undefined) return '';
+  const text = String(raw);
+  if (/^(?:[ \t]*\r?\n)*--[^\r\n]+\r?\n/.test(text) && /Content-(?:Disposition|Type)\s*:/i.test(text)) {
+    return redactMultipartText(text, undefined, { strict: false, depth: 0, maxDepth: 8 });
+  }
+  return redactPlainSensitiveText(text);
+}
+
+function redactSensitiveObject(val, seen = new WeakSet()) {
+  if (val === null || val === undefined) return val;
+  if (typeof val === 'string') return redactSensitiveText(val);
+  if (typeof val !== 'object') return val;
+  if (seen.has(val)) return '[Circular]';
+  seen.add(val);
+  if (Array.isArray(val)) return val.map((item) => redactSensitiveObject(item, seen));
+  const out = {};
+  for (const [k, v] of Object.entries(val)) {
+    out[k] = isSensitiveKey(k) ? '[REDACTED]' : redactSensitiveObject(v, seen);
+  }
+  return out;
+}
+
+function redactSensitiveSnippet(raw) {
+  return redactSensitiveText(raw);
+}
+
 function cmdPreflight(flags = {}) {
   const ts = loadTypeScript();
   const config = readJson(CONFIG_PATH, detectEnvironment());
@@ -3123,10 +3813,23 @@ function cmdPreflight(flags = {}) {
   const modulesDoc = readJson(MODULES_PATH, { modules: [], deprecatedOldFiles: [], ignoredNewFiles: [] });
   const httpCalleeRe = new RegExp(rules.httpCalleeRegex, 'i');
   const detectedStack = detectStack(CWD);
-  const requestedStack = typeof flags.stack === 'string' ? flags.stack.toLowerCase() : detectedStack.framework;
-  const runReactRules = requestedStack === 'react' || requestedStack === 'all' || requestedStack === 'vanilla';
-  const runVueRules = requestedStack === 'vue' || requestedStack === 'all';
-  const runOpenWcRules = requestedStack === 'openwc' || requestedStack === 'all';
+  const detectedFrameworks =
+    Array.isArray(detectedStack.frameworks) && detectedStack.frameworks.length
+      ? detectedStack.frameworks
+      : [detectedStack.framework];
+  const requestedList = (
+    typeof flags.stack === 'string' && flags.stack.trim()
+      ? flags.stack.split(',')
+      : detectedFrameworks
+  )
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const requestedStackSet = new Set(requestedList);
+  const requestedStack = requestedList.join(',') || detectedStack.framework;
+  const runAll = requestedStackSet.has('all');
+  const runReactRules = runAll || requestedStackSet.has('react') || requestedStackSet.has('vanilla');
+  const runVueRules = runAll || requestedStackSet.has('vue');
+  const runOpenWcRules = runAll || requestedStackSet.has('openwc');
 
   const fileToModule = new Map();
   for (const m of modulesDoc.modules || []) {
@@ -3150,7 +3853,11 @@ function cmdPreflight(flags = {}) {
   }
 
   const findings = [];
-  const pushFinding = (info) => findings.push(info);
+  const pushFinding = (info) =>
+    findings.push({
+      ...info,
+      snippet: redactSensitiveSnippet(info.snippet).replace(/\s+/g, ' ').slice(0, 120)
+    });
 
   const unwrap = (n) => {
     let cur = n;
@@ -3208,324 +3915,383 @@ function cmdPreflight(flags = {}) {
       (modInfo.layer === null && /(store|service|api|http|util)/i.test(relFile));
 
     if (runVueRules && (ext === '.vue' || /\.(js|ts|mjs)$/.test(ext))) {
-      for (const vf of scanVuePreflight(code, relFile, modInfo)) pushFinding(vf);
+      for (const vf of vueSfc.scanVuePreflight(code, relFile, modInfo, ts)) pushFinding(vf);
     }
 
+    const scanUnits = [];
     if (ext === '.vue') {
-      continue;
-    }
-
-    const kind = ext === '.ts' ? ts.ScriptKind.TS : ext === '.tsx' ? ts.ScriptKind.TSX : ts.ScriptKind.JSX;
-    const sf = ts.createSourceFile(absFile, code, ts.ScriptTarget.Latest, true, kind);
-
-    if (runOpenWcRules) {
-      for (const ofind of scanOpenWcPreflight(ts, sf, code, relFile, modInfo)) pushFinding(ofind);
-    }
-
-    const makeBase = (node, rule, severity, advice) => {
-      const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
-      return {
-        rule,
-        severity,
-        file: relFile,
-        line,
-        loc: `${relFile}:${line}`,
-        module: modInfo.name,
-        layer: modInfo.layer,
-        snippet: node.getText(sf).replace(/\s+/g, ' ').slice(0, 120),
-        advice
-      };
-    };
-
-    const stateVarScopes = [new Set()];
-    const hasStateVar = (name) => stateVarScopes.some((s) => s.has(name));
-
-    const inspectContractCandidate = (fnName, fnNode, anchorNode) => {
-      if (!isContractFile || !fnNode || !fnNode.body) return;
-      const startLine = sf.getLineAndCharacterOfPosition(anchorNode.getStart(sf)).line + 1;
-      const endLine = sf.getLineAndCharacterOfPosition(fnNode.getEnd()).line + 1;
-      if (endLine - startLine + 1 < 4) return;
-
-      let decisionCount = 0;
-      let hasObjOrMathOrHttp = false;
-      const walk = (n) => {
-        if (
-          ts.isIfStatement(n) ||
-          ts.isConditionalExpression(n) ||
-          ts.isCaseClause(n) ||
-          ts.isCatchClause(n)
-        ) {
-          decisionCount++;
-        } else if (ts.isObjectLiteralExpression(n)) {
-          hasObjOrMathOrHttp = true;
-        } else if (
-          ts.isBinaryExpression(n) &&
-          [
-            ts.SyntaxKind.AsteriskToken,
-            ts.SyntaxKind.SlashToken,
-            ts.SyntaxKind.PlusToken,
-            ts.SyntaxKind.MinusToken
-          ].includes(n.operatorToken.kind)
-        ) {
-          hasObjOrMathOrHttp = true;
-        } else if (ts.isCallExpression(n)) {
-          const c = n.expression.getText(sf).replace(/\s+/g, '');
-          if (httpCalleeRe.test(c)) hasObjOrMathOrHttp = true;
-        }
-        ts.forEachChild(n, walk);
-      };
-      walk(fnNode.body);
-
-      if (decisionCount === 0 && hasObjOrMathOrHttp) {
-        pushFinding({
-          ...makeBase(
-            anchorNode,
-            'CONTRACT_HOTSPOT_CANDIDATE',
-            'INFO',
-            `无分支纯组装/计算/请求函数 [${fnName}]（${endLine - startLine + 1} 行），建议补 Golden Input→Output 契约单测校验字段名、类型与公式`
-          ),
-          snippet: fnName
+      const sfc = vueSfc.parseVueSfc(code);
+      for (const blk of sfc.scripts) {
+        scanUnits.push({
+          text: blk.content,
+          lineOffset: blk.startLine - 1,
+          kind: blk.isTs ? ts.ScriptKind.TS : ts.ScriptKind.JS,
+          isVueScript: true,
+          isSetup: Boolean(blk.isSetup)
         });
       }
-    };
+    } else {
+      const kind = ext === '.ts' ? ts.ScriptKind.TS : ext === '.tsx' ? ts.ScriptKind.TSX : ts.ScriptKind.JSX;
+      scanUnits.push({ text: code, lineOffset: 0, kind, isVueScript: false, isSetup: false });
+    }
 
-    const visit = (node) => {
-      const isFnScope =
-        ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isMethodDeclaration(node);
-      if (isFnScope) stateVarScopes.push(new Set());
+    for (const unit of scanUnits) {
+      const sf = ts.createSourceFile(absFile, unit.text, ts.ScriptTarget.Latest, true, unit.kind);
 
-      // Track local React state & Zustand store variables inside current scope
-      if (ts.isVariableDeclaration(node) && node.initializer && ts.isCallExpression(node.initializer)) {
-        const initCallee = node.initializer.expression.getText(sf).replace(/\s+/g, '');
-        if (/^(?:React\.)?useState$/.test(initCallee) && ts.isArrayBindingPattern(node.name)) {
-          const first = node.name.elements[0];
-          if (first && ts.isBindingElement(first) && ts.isIdentifier(first.name)) {
-            stateVarScopes[stateVarScopes.length - 1].add(first.name.text);
-          }
-        } else if (/^(?:.*\.)?use[A-Z]\w*Store$/.test(initCallee) && ts.isIdentifier(node.name)) {
-          stateVarScopes[stateVarScopes.length - 1].add(node.name.text);
-        }
+      if (!unit.isVueScript && runOpenWcRules) {
+        for (const ofind of scanOpenWcPreflight(ts, sf, unit.text, relFile, modInfo)) pushFinding(ofind);
       }
 
-      if (runReactRules && ts.isCallExpression(node)) {
-        const callee = node.expression.getText(sf).replace(/\s+/g, '');
+      const makeBase = (node, rule, severity, advice) => {
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1 + unit.lineOffset;
+        return {
+          rule,
+          severity,
+          file: relFile,
+          line,
+          loc: `${relFile}:${line}`,
+          module: modInfo.name,
+          layer: modInfo.layer,
+          snippet: redactSensitiveSnippet(node.getText(sf)).replace(/\s+/g, ' ').slice(0, 120),
+          advice
+        };
+      };
 
-        // Rule 1: ZUSTAND_UNSHALLOW_OBJECT_SELECTOR (HIGH)
-        if (/^(?:.*\.)?use[A-Z]\w*Store$/.test(callee) && node.arguments.length === 1) {
-          const sel = unwrap(node.arguments[0]);
-          if ((ts.isArrowFunction(sel) || ts.isFunctionExpression(sel)) && returnsObjOrArray(sel)) {
-            pushFinding(
-              makeBase(
-                node,
-                'ZUSTAND_UNSHALLOW_OBJECT_SELECTOR',
-                'HIGH',
-                'Zustand selector 返回新对象/数组字面量且未包裹 useShallow 或传比较器，React 18 下极易引发无限重渲染'
-              )
-            );
+      const stateVarScopes = [new Set()];
+      const hasStateVar = (name) => stateVarScopes.some((s) => s.has(name));
+
+      const inspectContractCandidate = (fnName, fnNode, anchorNode) => {
+        if (!isContractFile || !fnNode || !fnNode.body) return;
+        const startLine = sf.getLineAndCharacterOfPosition(anchorNode.getStart(sf)).line + 1;
+        const endLine = sf.getLineAndCharacterOfPosition(fnNode.getEnd()).line + 1;
+        if (endLine - startLine + 1 < 4) return;
+
+        let decisionCount = 0;
+        let hasObjOrMathOrHttp = false;
+        const walk = (n) => {
+          if (
+            ts.isIfStatement(n) ||
+            ts.isConditionalExpression(n) ||
+            ts.isCaseClause(n) ||
+            ts.isCatchClause(n)
+          ) {
+            decisionCount++;
+          } else if (ts.isObjectLiteralExpression(n)) {
+            hasObjOrMathOrHttp = true;
+          } else if (
+            ts.isBinaryExpression(n) &&
+            [
+              ts.SyntaxKind.AsteriskToken,
+              ts.SyntaxKind.SlashToken,
+              ts.SyntaxKind.PlusToken,
+              ts.SyntaxKind.MinusToken
+            ].includes(n.operatorToken.kind)
+          ) {
+            hasObjOrMathOrHttp = true;
+          } else if (ts.isCallExpression(n)) {
+            const c = n.expression.getText(sf).replace(/\s+/g, '');
+            if (httpCalleeRe.test(c)) hasObjOrMathOrHttp = true;
           }
+          ts.forEachChild(n, walk);
+        };
+        walk(fnNode.body);
+
+        if (decisionCount === 0 && hasObjOrMathOrHttp) {
+          pushFinding({
+            ...makeBase(
+              anchorNode,
+              'CONTRACT_HOTSPOT_CANDIDATE',
+              'INFO',
+              `无分支纯组装/计算/请求函数 [${fnName}]（${endLine - startLine + 1} 行），建议补 Golden Input→Output 契约单测校验字段名、类型与公式`
+            ),
+            snippet: fnName
+          });
         }
+      };
 
-        // Rules 2, 3, 4: useEffect / useLayoutEffect checks
-        if (/^(?:React\.)?(?:useEffect|useLayoutEffect)$/.test(callee) && node.arguments.length >= 1) {
-          const cb = unwrap(node.arguments[0]);
-          if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
-            const cbBodyText = cb.body.getText(sf);
-            let hasAsyncOrSub = false;
-            let hasWriteHttpOrSideEffect = false;
-            let hasStateOrHttp = false;
-            let hasCleanup = false;
-            const hasCancelFlag =
-              cbBodyText.includes('AbortController') ||
-              /\b(cancelled|canceled|ignore|ignored|isMounted|mounted|aborted|active)\b/i.test(cbBodyText);
-            const hasRefGuard = /\.current\b/.test(cbBodyText);
+      const isPiniaDefineStoreCall = (n) =>
+        Boolean(n && ts.isCallExpression(n) && /(^|\.)defineStore$/.test(n.expression.getText(sf).replace(/\s+/g, '')));
 
-            const walkCb = (n, inNestedFn) => {
-              if (!inNestedFn && ts.isReturnStatement(n) && n.expression) {
-                const re = unwrap(n.expression);
-                if (
-                  ts.isArrowFunction(re) ||
-                  ts.isFunctionExpression(re) ||
-                  ts.isIdentifier(re) ||
-                  ts.isCallExpression(re)
-                ) {
-                  hasCleanup = true;
-                }
+      const visit = (node) => {
+        const isFnScope =
+          ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isMethodDeclaration(node);
+        if (isFnScope) stateVarScopes.push(new Set());
+
+        if (!unit.isVueScript) {
+          // Track local React state & Zustand store variables inside current scope
+          if (ts.isVariableDeclaration(node) && node.initializer && ts.isCallExpression(node.initializer)) {
+            const initCallee = node.initializer.expression.getText(sf).replace(/\s+/g, '');
+            if (/^(?:React\.)?useState$/.test(initCallee) && ts.isArrayBindingPattern(node.name)) {
+              const first = node.name.elements[0];
+              if (first && ts.isBindingElement(first) && ts.isIdentifier(first.name)) {
+                stateVarScopes[stateVarScopes.length - 1].add(first.name.text);
               }
-              const nextNested =
-                inNestedFn ||
-                ts.isFunctionDeclaration(n) ||
-                ts.isFunctionExpression(n) ||
-                ts.isArrowFunction(n);
-              if (ts.isAwaitExpression(n)) hasAsyncOrSub = true;
-              if (ts.isCallExpression(n)) {
-                const c = n.expression.getText(sf).replace(/\s+/g, '');
-                if (httpCalleeRe.test(c)) {
-                  hasAsyncOrSub = true;
-                  hasStateOrHttp = true;
-                }
-                if (/\.(post|put|delete|patch)$/i.test(c) || /^(?:window\.)?open$|^Modal\.confirm$/.test(c)) {
-                  hasWriteHttpOrSideEffect = true;
-                }
-                if (/\.then$/.test(c) || /^(?:window\.)?(?:addEventListener|setInterval|setTimeout)$/.test(c)) {
-                  hasAsyncOrSub = true;
-                }
-                if (/^set[A-Z]\w*$/.test(c) || /(^|\.)dispatch$/.test(c)) {
-                  hasStateOrHttp = true;
-                }
-              }
-              ts.forEachChild(n, (child) => walkCb(child, nextNested));
-            };
-            walkCb(cb.body, false);
+            } else if (/^(?:.*\.)?use[A-Z]\w*Store$/.test(initCallee) && ts.isIdentifier(node.name)) {
+              stateVarScopes[stateVarScopes.length - 1].add(node.name.text);
+            }
+          }
 
-            // Rule 2: EFFECT_UNSTABLE_OR_MISSING_DEPS (HIGH)
-            const commentText = getLeadingStatementComment(sf, code, node);
-            if (/eslint-disable/i.test(commentText) && /exhaustive-deps/i.test(commentText)) {
-              pushFinding(
-                makeBase(
-                  node,
-                  'EFFECT_UNSTABLE_OR_MISSING_DEPS',
-                  'HIGH',
-                  '手动屏蔽了 react-hooks/exhaustive-deps，请核对是否漏监听老分支 prop 变化或存在过期闭包'
-                )
-              );
-            } else if (node.arguments.length === 1 && hasStateOrHttp) {
-              pushFinding(
-                makeBase(
-                  node,
-                  'EFFECT_UNSTABLE_OR_MISSING_DEPS',
-                  'HIGH',
-                  'useEffect 缺少依赖数组且内部含请求/状态更新，每次渲染都会重复触发'
-                )
-              );
-            } else if (node.arguments.length >= 2 && ts.isArrayLiteralExpression(node.arguments[1])) {
-              const hasUnstable = node.arguments[1].elements.some((el) => {
-                const u = unwrap(el);
-                return (
-                  ts.isObjectLiteralExpression(u) ||
-                  ts.isArrayLiteralExpression(u) ||
-                  ts.isArrowFunction(u) ||
-                  ts.isFunctionExpression(u)
-                );
-              });
-              if (hasUnstable) {
+          if (runReactRules && ts.isCallExpression(node)) {
+            const callee = node.expression.getText(sf).replace(/\s+/g, '');
+
+            // Rule 1: ZUSTAND_UNSHALLOW_OBJECT_SELECTOR (HIGH)
+            if (/^(?:.*\.)?use[A-Z]\w*Store$/.test(callee) && node.arguments.length === 1) {
+              const sel = unwrap(node.arguments[0]);
+              if ((ts.isArrowFunction(sel) || ts.isFunctionExpression(sel)) && returnsObjOrArray(sel)) {
                 pushFinding(
                   makeBase(
                     node,
-                    'EFFECT_UNSTABLE_OR_MISSING_DEPS',
+                    'ZUSTAND_UNSHALLOW_OBJECT_SELECTOR',
                     'HIGH',
-                    '依赖数组含内联对象/数组/函数字面量，每次渲染引用变化易引发死循环或重复请求'
+                    'Zustand selector 返回新对象/数组字面量且未包裹 useShallow 或传比较器，React 18 下极易引发无限重渲染'
                   )
                 );
               }
             }
 
-            // Rule 3: EFFECT_ASYNC_STALE_CLOSURE_OR_NO_CLEANUP (HIGH)
-            if (/^(?:React\.)?useEffect$/.test(callee) && hasAsyncOrSub && !hasCleanup && !hasCancelFlag) {
-              pushFinding(
-                makeBase(
-                  node,
-                  'EFFECT_ASYNC_STALE_CLOSURE_OR_NO_CLEANUP',
-                  'HIGH',
-                  'useEffect 含异步请求/订阅/定时器但无 cleanup 函数或取消/mounted 标记，易引发卸载更新或竞态串数据'
-                )
-              );
+            // Rules 2, 3, 4: useEffect / useLayoutEffect checks
+            if (/^(?:React\.)?(?:useEffect|useLayoutEffect)$/.test(callee) && node.arguments.length >= 1) {
+              const cb = unwrap(node.arguments[0]);
+              if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
+                const cbBodyText = cb.body.getText(sf);
+                let hasAsyncOrSub = false;
+                let hasWriteHttpOrSideEffect = false;
+                let hasStateOrHttp = false;
+                let hasCleanup = false;
+                const hasCancelFlag =
+                  cbBodyText.includes('AbortController') ||
+                  /\b(cancelled|canceled|ignore|ignored|isMounted|mounted|aborted|active)\b/i.test(cbBodyText);
+                const hasRefGuard = /\.current\b/.test(cbBodyText);
+
+                const walkCb = (n, inNestedFn) => {
+                  if (!inNestedFn && ts.isReturnStatement(n) && n.expression) {
+                    const re = unwrap(n.expression);
+                    if (
+                      ts.isArrowFunction(re) ||
+                      ts.isFunctionExpression(re) ||
+                      ts.isIdentifier(re) ||
+                      ts.isCallExpression(re)
+                    ) {
+                      hasCleanup = true;
+                    }
+                  }
+                  const nextNested =
+                    inNestedFn ||
+                    ts.isFunctionDeclaration(n) ||
+                    ts.isFunctionExpression(n) ||
+                    ts.isArrowFunction(n);
+                  if (ts.isAwaitExpression(n)) hasAsyncOrSub = true;
+                  if (ts.isCallExpression(n)) {
+                    const c = n.expression.getText(sf).replace(/\s+/g, '');
+                    if (httpCalleeRe.test(c)) {
+                      hasAsyncOrSub = true;
+                      hasStateOrHttp = true;
+                    }
+                    if (/\.(post|put|delete|patch)$/i.test(c) || /^(?:window\.)?open$|^Modal\.confirm$/.test(c)) {
+                      hasWriteHttpOrSideEffect = true;
+                    }
+                    if (/\.then$/.test(c) || /^(?:window\.)?(?:addEventListener|setInterval|setTimeout)$/.test(c)) {
+                      hasAsyncOrSub = true;
+                    }
+                    if (/^set[A-Z]\w*$/.test(c) || /(^|\.)dispatch$/.test(c)) {
+                      hasStateOrHttp = true;
+                    }
+                  }
+                  ts.forEachChild(n, (child) => walkCb(child, nextNested));
+                };
+                walkCb(cb.body, false);
+
+                // Rule 2: EFFECT_UNSTABLE_OR_MISSING_DEPS (HIGH)
+                const commentText = getLeadingStatementComment(sf, unit.text, node);
+                if (/eslint-disable/i.test(commentText) && /exhaustive-deps/i.test(commentText)) {
+                  pushFinding(
+                    makeBase(
+                      node,
+                      'EFFECT_UNSTABLE_OR_MISSING_DEPS',
+                      'HIGH',
+                      '手动屏蔽了 react-hooks/exhaustive-deps，请核对是否漏监听老分支 prop 变化或存在过期闭包'
+                    )
+                  );
+                } else if (node.arguments.length === 1 && hasStateOrHttp) {
+                  pushFinding(
+                    makeBase(
+                      node,
+                      'EFFECT_UNSTABLE_OR_MISSING_DEPS',
+                      'HIGH',
+                      'useEffect 缺少依赖数组且内部含请求/状态更新，每次渲染都会重复触发'
+                    )
+                  );
+                } else if (node.arguments.length >= 2 && ts.isArrayLiteralExpression(node.arguments[1])) {
+                  const hasUnstable = node.arguments[1].elements.some((el) => {
+                    const u = unwrap(el);
+                    return (
+                      ts.isObjectLiteralExpression(u) ||
+                      ts.isArrayLiteralExpression(u) ||
+                      ts.isArrowFunction(u) ||
+                      ts.isFunctionExpression(u)
+                    );
+                  });
+                  if (hasUnstable) {
+                    pushFinding(
+                      makeBase(
+                        node,
+                        'EFFECT_UNSTABLE_OR_MISSING_DEPS',
+                        'HIGH',
+                        '依赖数组含内联对象/数组/函数字面量，每次渲染引用变化易引发死循环或重复请求'
+                      )
+                    );
+                  }
+                }
+
+                // Rule 3: EFFECT_ASYNC_STALE_CLOSURE_OR_NO_CLEANUP (HIGH)
+                if (/^(?:React\.)?useEffect$/.test(callee) && hasAsyncOrSub && !hasCleanup && !hasCancelFlag) {
+                  pushFinding(
+                    makeBase(
+                      node,
+                      'EFFECT_ASYNC_STALE_CLOSURE_OR_NO_CLEANUP',
+                      'HIGH',
+                      'useEffect 含异步请求/订阅/定时器但无 cleanup 函数或取消/mounted 标记，易引发卸载更新或竞态串数据'
+                    )
+                  );
+                }
+
+                // Rule 4: EFFECT_STRICTMODE_NON_IDEMPOTENT (MEDIUM)
+                if (
+                  /^(?:React\.)?useEffect$/.test(callee) &&
+                  node.arguments.length >= 2 &&
+                  hasWriteHttpOrSideEffect &&
+                  !hasRefGuard &&
+                  !hasCleanup
+                ) {
+                  pushFinding(
+                    makeBase(
+                      node,
+                      'EFFECT_STRICTMODE_NON_IDEMPOTENT',
+                      'MEDIUM',
+                      'useEffect 内含写请求/弹窗副作用且无 ref 守卫或清理逻辑，React 18 StrictMode 开发态会双触发'
+                    )
+                  );
+                }
+              }
             }
 
-            // Rule 4: EFFECT_STRICTMODE_NON_IDEMPOTENT (MEDIUM)
+            // Rule 5: DIRECT_STATE_MUTATION_IN_HANDLER (MEDIUM)
             if (
-              /^(?:React\.)?useEffect$/.test(callee) &&
-              node.arguments.length >= 2 &&
-              hasWriteHttpOrSideEffect &&
-              !hasRefGuard &&
-              !hasCleanup
+              ts.isPropertyAccessExpression(node.expression) &&
+              MUTATING_METHODS.has(node.expression.name.text) &&
+              ts.isIdentifier(node.expression.expression) &&
+              hasStateVar(node.expression.expression.text)
             ) {
               pushFinding(
                 makeBase(
                   node,
-                  'EFFECT_STRICTMODE_NON_IDEMPOTENT',
+                  'DIRECT_STATE_MUTATION_IN_HANDLER',
                   'MEDIUM',
-                  'useEffect 内含写请求/弹窗副作用且无 ref 守卫或清理逻辑，React 18 StrictMode 开发态会双触发'
+                  `直接原地修改 state/store 引用 [${node.expression.expression.text}.${node.expression.name.text}]，React 18 浅比较可能跳过重渲染`
                 )
               );
             }
           }
         }
 
-        // Rule 5: DIRECT_STATE_MUTATION_IN_HANDLER (MEDIUM)
-        if (
-          ts.isPropertyAccessExpression(node.expression) &&
-          MUTATING_METHODS.has(node.expression.name.text) &&
-          ts.isIdentifier(node.expression.expression) &&
-          hasStateVar(node.expression.expression.text)
-        ) {
-          pushFinding(
-            makeBase(
-              node,
-              'DIRECT_STATE_MUTATION_IN_HANDLER',
-              'MEDIUM',
-              `直接原地修改 state/store 引用 [${node.expression.expression.text}.${node.expression.name.text}]，React 18 浅比较可能跳过重渲染`
-            )
-          );
-        }
-      }
+        // Rule 6: CONTRACT_HOTSPOT_CANDIDATE (INFO)
+        const isExported = Boolean(
+          node.modifiers && node.modifiers.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+        );
+        const isPiniaSetupFn =
+          node.parent &&
+          ts.isBlock(node.parent) &&
+          node.parent.parent &&
+          (ts.isArrowFunction(node.parent.parent) || ts.isFunctionExpression(node.parent.parent)) &&
+          isPiniaDefineStoreCall(node.parent.parent.parent);
+        const isPiniaSetupVar =
+          node.parent &&
+          ts.isVariableDeclarationList(node.parent) &&
+          node.parent.parent &&
+          ts.isVariableStatement(node.parent.parent) &&
+          node.parent.parent.parent &&
+          ts.isBlock(node.parent.parent.parent) &&
+          node.parent.parent.parent.parent &&
+          (ts.isArrowFunction(node.parent.parent.parent.parent) || ts.isFunctionExpression(node.parent.parent.parent.parent)) &&
+          isPiniaDefineStoreCall(node.parent.parent.parent.parent.parent);
+        const isPiniaOptionsSection = (objParent) => {
+          const propAssign = objParent?.parent;
+          if (!propAssign || !ts.isPropertyAssignment(propAssign)) return false;
+          const secName = ts.isIdentifier(propAssign.name) ? propAssign.name.text : '';
+          if (secName !== 'actions' && secName !== 'getters') return false;
+          const storeObj = propAssign.parent;
+          return Boolean(storeObj && ts.isObjectLiteralExpression(storeObj) && isPiniaDefineStoreCall(storeObj.parent));
+        };
+        const isVueSetupTopFn = unit.isVueScript && unit.isSetup && node.parent && ts.isSourceFile(node.parent);
+        const isVueSetupTopVar =
+          unit.isVueScript &&
+          unit.isSetup &&
+          node.parent &&
+          ts.isVariableDeclarationList(node.parent) &&
+          node.parent.parent &&
+          ts.isVariableStatement(node.parent.parent) &&
+          node.parent.parent.parent &&
+          ts.isSourceFile(node.parent.parent.parent);
 
-      // Rule 6: CONTRACT_HOTSPOT_CANDIDATE (INFO)
-      const isExported = Boolean(
-        node.modifiers && node.modifiers.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
-      );
-      if (ts.isFunctionDeclaration(node) && isExported && node.name) {
-        inspectContractCandidate(node.name.text, node, node);
-      } else if (ts.isVariableStatement(node) && isExported) {
-        for (const decl of node.declarationList.declarations) {
-          if (ts.isIdentifier(decl.name) && decl.initializer) {
-            const init = unwrap(decl.initializer);
-            if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
-              inspectContractCandidate(decl.name.text, init, decl);
+        if (ts.isFunctionDeclaration(node) && node.name && (isExported || isPiniaSetupFn || isVueSetupTopFn)) {
+          inspectContractCandidate(node.name.text, node, node);
+        } else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+          const init = unwrap(node.initializer);
+          if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+            const stmtExported = Boolean(
+              node.parent?.parent &&
+                ts.isVariableStatement(node.parent.parent) &&
+                node.parent.parent.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+            );
+            if (stmtExported || isPiniaSetupVar || isVueSetupTopVar) {
+              inspectContractCandidate(node.name.text, init, node);
             }
           }
+        } else if (
+          ts.isPropertyAssignment(node) &&
+          (ts.isArrowFunction(unwrap(node.initializer)) || ts.isFunctionExpression(unwrap(node.initializer))) &&
+          node.parent &&
+          ts.isObjectLiteralExpression(node.parent)
+        ) {
+          const parentObj = node.parent;
+          const grand = parentObj.parent;
+          const isStoreOrExportObj =
+            (grand && ts.isExportAssignment(grand)) ||
+            (grand &&
+              ts.isCallExpression(grand) &&
+              /create$/.test(grand.expression.getText(sf).replace(/\s+/g, ''))) ||
+            (grand &&
+              ts.isArrowFunction(grand) &&
+              grand.parent &&
+              ts.isCallExpression(grand.parent) &&
+              /create$/.test(grand.parent.expression.getText(sf).replace(/\s+/g, ''))) ||
+            isPiniaOptionsSection(parentObj);
+          if (isStoreOrExportObj) {
+            const pName =
+              ts.isIdentifier(node.name) || ts.isStringLiteral(node.name) ? node.name.text : '(method)';
+            inspectContractCandidate(pName, unwrap(node.initializer), node);
+          }
+        } else if (ts.isMethodDeclaration(node) && node.parent && ts.isObjectLiteralExpression(node.parent)) {
+          const grand = node.parent.parent;
+          const isStoreOrExportObj =
+            (grand && ts.isExportAssignment(grand)) ||
+            (grand &&
+              ts.isArrowFunction(grand) &&
+              grand.parent &&
+              ts.isCallExpression(grand.parent) &&
+              /create$/.test(grand.parent.expression.getText(sf).replace(/\s+/g, ''))) ||
+            isPiniaOptionsSection(node.parent);
+          if (isStoreOrExportObj && node.name) {
+            inspectContractCandidate(node.name.getText(sf), node, node);
+          }
         }
-      } else if (
-        ts.isPropertyAssignment(node) &&
-        (ts.isArrowFunction(unwrap(node.initializer)) || ts.isFunctionExpression(unwrap(node.initializer))) &&
-        node.parent &&
-        ts.isObjectLiteralExpression(node.parent)
-      ) {
-        const parentObj = node.parent;
-        const grand = parentObj.parent;
-        const isStoreOrExportObj =
-          (grand && ts.isExportAssignment(grand)) ||
-          (grand &&
-            ts.isCallExpression(grand) &&
-            /create$/.test(grand.expression.getText(sf).replace(/\s+/g, ''))) ||
-          (grand &&
-            ts.isArrowFunction(grand) &&
-            grand.parent &&
-            ts.isCallExpression(grand.parent) &&
-            /create$/.test(grand.parent.expression.getText(sf).replace(/\s+/g, '')));
-        if (isStoreOrExportObj) {
-          const pName =
-            ts.isIdentifier(node.name) || ts.isStringLiteral(node.name) ? node.name.text : '(method)';
-          inspectContractCandidate(pName, unwrap(node.initializer), node);
-        }
-      } else if (ts.isMethodDeclaration(node) && node.parent && ts.isObjectLiteralExpression(node.parent)) {
-        const grand = node.parent.parent;
-        const isStoreOrExportObj =
-          (grand && ts.isExportAssignment(grand)) ||
-          (grand &&
-            ts.isArrowFunction(grand) &&
-            grand.parent &&
-            ts.isCallExpression(grand.parent) &&
-            /create$/.test(grand.parent.expression.getText(sf).replace(/\s+/g, '')));
-        if (isStoreOrExportObj && node.name) {
-          inspectContractCandidate(node.name.getText(sf), node, node);
-        }
-      }
 
-      ts.forEachChild(node, visit);
-      if (isFnScope) stateVarScopes.pop();
-    };
+        ts.forEachChild(node, visit);
+        if (isFnScope) stateVarScopes.pop();
+      };
 
-    visit(sf);
+      visit(sf);
+    }
   }
 
   const high = findings.filter((f) => f.severity === 'HIGH');
@@ -3584,12 +4350,89 @@ function cmdPreflight(flags = {}) {
 
 const E2E_AUTH_PROFILE_PATH = path.join(PARITY_DIR, 'e2e-auth-profile.json');
 const E2E_REPORT_PATH = path.join(PARITY_DIR, 'e2e-report.md');
+const E2E_DEFAULT_LOGIN_HOSTS = ['login.microsoftonline.com', 'auth0.com', 'okta.com'];
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 
 function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function makeE2eError(code, status, message, exitCode, historyAction = null) {
+  const err = makeCliError(message, exitCode);
+  err.code = code;
+  err.e2eStatus = status;
+  err.historyAction = historyAction;
+  return err;
+}
+
+function canonicalizeWithMissingTail(targetPath) {
+  let cur = path.resolve(targetPath);
+  const missingSegments = [];
+  while (true) {
+    if (fs.existsSync(cur)) {
+      try {
+        const realExisting = fs.realpathSync(cur);
+        return missingSegments.length > 0 ? path.join(realExisting, ...missingSegments) : realExisting;
+      } catch {
+        return path.resolve(targetPath);
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      return path.resolve(targetPath);
+    }
+    missingSegments.unshift(path.basename(cur));
+    cur = parent;
+  }
+}
+
+function resolveTargetDirInfo(dirArg, baseDir = CWD) {
+  const targetDir = path.resolve(baseDir, dirArg || '../parity-e2e');
+  const checkPair = (a, b) => {
+    const rel = path.relative(a, b);
+    const isSame = rel === '';
+    const isOutside = rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+    return { rel, isSame, isInside: isSame || !isOutside };
+  };
+  let info = checkPair(baseDir, targetDir);
+  if (!info.isInside) {
+    const realBase = canonicalizeWithMissingTail(baseDir);
+    const realTarget = canonicalizeWithMissingTail(targetDir);
+    const realInfo = checkPair(realBase, realTarget);
+    if (realInfo.isInside) info = realInfo;
+  }
+  return {
+    targetDir,
+    relTarget: info.rel || targetDir,
+    isSameAsCwd: info.isSame,
+    isInsideRepo: info.isInside
+  };
+}
+
+function findExecutableInPath(candidates) {
+  const pathEnv = process.env.PATH || '';
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  for (const bin of candidates) {
+    for (const dir of dirs) {
+      const full = path.join(dir, bin);
+      try {
+        if (fs.statSync(full).isFile()) {
+          fs.accessSync(full, fs.constants.X_OK);
+          return full;
+        }
+      } catch {}
+    }
+  }
+  return null;
+}
+
 function detectLocalBrowserChannel() {
+  const explicitPath = process.env.PARITY_BROWSER_PATH;
+  if (explicitPath && fs.existsSync(explicitPath)) {
+    if (/msedge|edge/i.test(explicitPath)) return 'msedge';
+    if (/chromium/i.test(explicitPath)) return 'chromium';
+    return 'chrome';
+  }
   if (process.platform === 'darwin') {
     if (fs.existsSync('/Applications/Google Chrome.app')) return 'chrome';
     if (fs.existsSync('/Applications/Microsoft Edge.app')) return 'msedge';
@@ -3602,10 +4445,9 @@ function detectLocalBrowserChannel() {
       if (fs.existsSync(path.join(r, 'Microsoft/Edge/Application/msedge.exe'))) return 'msedge';
     }
   } else {
-    for (const bin of ['google-chrome', 'google-chrome-stable']) {
-      if (spawnSync('which', [bin], { stdio: 'ignore' }).status === 0) return 'chrome';
-    }
-    if (spawnSync('which', ['microsoft-edge'], { stdio: 'ignore' }).status === 0) return 'msedge';
+    if (findExecutableInPath(['google-chrome', 'google-chrome-stable'])) return 'chrome';
+    if (findExecutableInPath(['chromium', 'chromium-browser'])) return 'chromium';
+    if (findExecutableInPath(['microsoft-edge'])) return 'msedge';
   }
   return 'chrome';
 }
@@ -3625,9 +4467,15 @@ function deriveE2eApiRegex(rules, authProfile = null) {
   } catch {
     cleaned = '(\\/api\\/|\\/v\\d+\\/)';
   }
-  const extraPrefixes = ((authProfile && authProfile.devProxyPrefixes) || []).filter((p) => {
+  const extraCandidates = [
+    ...new Set([
+      ...((authProfile && authProfile.devProxyPrefixes) || []),
+      ...((authProfile && authProfile.authEndpoints) || [])
+    ])
+  ];
+  const extraPrefixes = extraCandidates.filter((p) => {
     try {
-      return p && p.startsWith('/') && p.length > 1 && !new RegExp(cleaned, 'i').test(`${p}/test`);
+      return typeof p === 'string' && p.startsWith('/') && p.length > 1 && !new RegExp(cleaned, 'i').test(`${p}/test`);
     } catch {
       return false;
     }
@@ -3697,17 +4545,51 @@ function extractConfigHints(projectDir) {
   };
 }
 
-function detectProjectAuthProfile(config) {
-  const existing = readJson(E2E_AUTH_PROFILE_PATH, {});
-  const mechanisms = new Set();
-  let usesCookies = false;
+function detectProjectAuthProfile(config, { refresh = false } = {}) {
+  const rawExisting = refresh ? {} : readJson(E2E_AUTH_PROFILE_PATH, {});
+  const existing = rawExisting && typeof rawExisting === 'object' && !Array.isArray(rawExisting) ? rawExisting : {};
+  const baseProfile = refresh ? {} : structuredClone(existing);
+  const seedSet = (arr, filterFn = null) => {
+    const s = new Set();
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        if (typeof item === 'string' && item.trim() && (!filterFn || filterFn(item))) {
+          s.add(item);
+        }
+      }
+    }
+    return s;
+  };
+  const mergeProfileArray = (existingArr, detectedSet, { dropNoneWhenNonEmpty = false } = {}) => {
+    const nonStrings = Array.isArray(existingArr) ? existingArr.filter((x) => typeof x !== 'string') : [];
+    const strSet = new Set();
+    if (Array.isArray(existingArr)) {
+      for (const item of existingArr) {
+        if (typeof item === 'string' && item.trim()) strSet.add(item);
+      }
+    }
+    for (const item of detectedSet) {
+      if (typeof item === 'string' && item.trim()) strSet.add(item);
+    }
+    let strings = [...strSet];
+    if (dropNoneWhenNonEmpty) {
+      const nonNone = strings.filter((x) => x !== 'none');
+      if (nonNone.length > 0 || nonStrings.length > 0) strings = nonNone;
+      else if (strings.length === 0) strings = ['none'];
+    }
+    strings.sort();
+    return [...strings, ...nonStrings];
+  };
+  const mechanisms = seedSet(existing.mechanisms, (m) => m !== 'none');
+  let usesCookies = Boolean(existing.usesCookies);
   let hasFormLoginRoute = false;
-  const localStorageKeys = new Set();
-  const sessionStorageKeys = new Set();
-  const authRoutes = new Set();
-  const authEndpoints = new Set();
-  const loginHosts = new Set();
-  const devProxyPrefixes = new Set();
+  const localStorageKeys = seedSet(existing.localStorageKeys);
+  const sessionStorageKeys = seedSet(existing.sessionStorageKeys);
+  const authRoutes = seedSet(existing.authRoutes);
+  const customAuthRoutes = seedSet(existing.customAuthRoutes);
+  const authEndpoints = seedSet(existing.authEndpoints);
+  const loginHosts = seedSet(existing.loginHosts);
+  const devProxyPrefixes = seedSet(existing.devProxyPrefixes);
 
   const newHints = extractConfigHints(CWD);
   newHints.proxyPrefixes.forEach((p) => devProxyPrefixes.add(p));
@@ -3723,6 +4605,49 @@ function detectProjectAuthProfile(config) {
     mechanisms.add('oauth-sso');
   }
 
+  const rules = fs.existsSync(RULES_PATH) ? readJson(RULES_PATH, DEFAULT_RULES) : DEFAULT_RULES;
+  const normalizeAuthRoute = (raw) => {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const withSlash = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+    const clean = withSlash.replace(/\/+$/, '');
+    return clean.length > 1 ? clean : null;
+  };
+  const defaultAuthRoutes = DEFAULT_RULES.authRoutePatterns.map(normalizeAuthRoute).filter(Boolean);
+  const defaultAuthRouteSet = new Set(defaultAuthRoutes.map((r) => r.toLowerCase()));
+  const configuredAuthRoutes = (Array.isArray(rules?.authRoutePatterns) ? rules.authRoutePatterns : defaultAuthRoutes)
+    .map(normalizeAuthRoute)
+    .filter(Boolean);
+  const existingCustomAuthRoutes = (Array.isArray(existing.customAuthRoutes) ? existing.customAuthRoutes : [])
+    .map(normalizeAuthRoute)
+    .filter(Boolean);
+  const allAuthRoutePatterns = [...new Set([...defaultAuthRoutes, ...configuredAuthRoutes, ...existingCustomAuthRoutes])]
+    .sort((a, b) => b.length - a.length);
+  const extraAuthRoutePatterns = [...new Set([...configuredAuthRoutes, ...existingCustomAuthRoutes])]
+    .filter((r) => !defaultAuthRouteSet.has(r.toLowerCase()))
+    .sort((a, b) => b.length - a.length);
+  const allPatternBodies = allAuthRoutePatterns.map((p) => escapeRegExp(p.slice(1)));
+  const extraPatternBodies = extraAuthRoutePatterns.map((p) => escapeRegExp(p.slice(1)));
+  const oauthSsoRe =
+    extraPatternBodies.length > 0
+      ? new RegExp(
+          `\\/oauth|\\/sso\\b|msal|oidc|keycloak|saml|login\\.microsoftonline|\\/(?:${extraPatternBodies.join('|')})(?=[/'"\`?\\s]|$)`,
+          'i'
+        )
+      : /\/oauth|\/sso\b|msal|oidc|keycloak|saml|login\.microsoftonline/i;
+  const routeReSource = `['"](\\/(?:${allPatternBodies.join('|')})(?:\\/[a-zA-Z0-9_-]+)?)['"]`;
+  const epPatternBodies = [
+    ...extraPatternBodies,
+    'oauth\\/token',
+    'oauth\\/authorize',
+    'refresh',
+    'logout',
+    'current-?user',
+    'me'
+  ];
+  const epReSource = `['"](\\/(?:[^'"\\s]{1,78}\\/)?(?:${epPatternBodies.join('|')}))['"]`;
+
   const AUTH_KEY_RE = /token|auth|user|session|csrf|xsrf|jwt|sso|oauth|tenant|role|perm/i;
   const filesToScan = [
     ...collectSourceFiles(config.newRoot),
@@ -3737,7 +4662,7 @@ function detectProjectAuthProfile(config) {
     } catch {
       continue;
     }
-    if (/\/oauth|\/ssoLogin|\/sso\b|msal|oidc|keycloak|saml|login\.microsoftonline/i.test(text)) {
+    if (oauthSsoRe.test(text)) {
       mechanisms.add('oauth-sso');
     }
     if (/withCredentials\s*:\s*true|credentials\s*:\s*['"]include['"]|document\.cookie|Cookies\.get|X-CSRF-Token|X-XSRF-TOKEN/i.test(text)) {
@@ -3763,12 +4688,12 @@ function detectProjectAuthProfile(config) {
         mechanisms.add('token-storage');
       }
     }
-    const routeRe = /['"](\/(?:ssoLogin|login|signin|oauth(?:\/[a-zA-Z0-9_-]+)?|callback|auth\/callback))['"]/gi;
+    const routeRe = new RegExp(routeReSource, 'gi');
     while ((m = routeRe.exec(text)) !== null) {
       authRoutes.add(m[1]);
       if (/^\/(?:login|signin)$/i.test(m[1])) hasFormLoginRoute = true;
     }
-    const epRe = /['"](\/[^'"\s]{1,78}(?:ssoLogin|oauth\/token|oauth\/authorize|refresh|logout|current-?user|\/me))['"]/gi;
+    const epRe = new RegExp(epReSource, 'gi');
     while ((m = epRe.exec(text)) !== null) {
       authEndpoints.add(m[1]);
     }
@@ -3781,25 +4706,32 @@ function detectProjectAuthProfile(config) {
   if (hasFormLoginRoute && !mechanisms.has('oauth-sso')) {
     mechanisms.add('form-login');
   }
-  const mechList = mechanisms.size > 0 ? [...mechanisms].sort() : ['none'];
+  const mergedMechanisms = mergeProfileArray(baseProfile.mechanisms, mechanisms, { dropNoneWhenNonEmpty: true });
+  const existingPorts =
+    baseProfile.detectedPorts && typeof baseProfile.detectedPorts === 'object' && !Array.isArray(baseProfile.detectedPorts)
+      ? baseProfile.detectedPorts
+      : {};
+  const mergedPorts = {
+    ...existingPorts,
+    oldPort: existingPorts.oldPort !== undefined && existingPorts.oldPort !== null ? existingPorts.oldPort : legacyHints.port,
+    newPort: existingPorts.newPort !== undefined && existingPorts.newPort !== null ? existingPorts.newPort : newHints.port
+  };
+  const hasManualNeedsAuth = !refresh && typeof baseProfile.manualNeedsAuth === 'boolean';
   const profile = {
+    ...baseProfile,
     detectedAt: new Date().toISOString(),
-    mechanisms: mechList,
-    needsAuth: mechList.some((x) => x !== 'none'),
+    mechanisms: mergedMechanisms,
+    needsAuth: hasManualNeedsAuth ? baseProfile.manualNeedsAuth : mergedMechanisms.some((x) => x !== 'none'),
     usesCookies,
-    localStorageKeys: [...localStorageKeys].sort(),
-    sessionStorageKeys: [...sessionStorageKeys].sort(),
-    authRoutes: [...authRoutes].sort(),
-    customAuthRoutes: Array.isArray(existing.customAuthRoutes) ? existing.customAuthRoutes : [],
-    authEndpoints: [...authEndpoints].sort(),
-    loginHosts: [...loginHosts].sort(),
-    devProxyPrefixes: [...devProxyPrefixes].sort(),
-    detectedPorts: {
-      oldPort: legacyHints.port,
-      newPort: newHints.port
-    },
-    readySelector: existing.readySelector !== undefined ? existing.readySelector : null,
-    ...(existing.notes ? { notes: existing.notes } : {})
+    localStorageKeys: mergeProfileArray(baseProfile.localStorageKeys, localStorageKeys),
+    sessionStorageKeys: mergeProfileArray(baseProfile.sessionStorageKeys, sessionStorageKeys),
+    authRoutes: mergeProfileArray(baseProfile.authRoutes, authRoutes),
+    customAuthRoutes: mergeProfileArray(baseProfile.customAuthRoutes, customAuthRoutes),
+    authEndpoints: mergeProfileArray(baseProfile.authEndpoints, authEndpoints),
+    loginHosts: mergeProfileArray(baseProfile.loginHosts, loginHosts),
+    devProxyPrefixes: mergeProfileArray(baseProfile.devProxyPrefixes, devProxyPrefixes),
+    detectedPorts: mergedPorts,
+    readySelector: baseProfile.readySelector !== undefined ? baseProfile.readySelector : null
   };
 
   ensureDir(PARITY_DIR);
@@ -3821,7 +4753,8 @@ function isUrlReachable(urlStr, timeoutMs = 2000) {
       const client = u.protocol === 'https:' ? https : http;
       const req = client.get(u, { timeout: timeoutMs }, (res) => {
         res.resume();
-        finish((res.statusCode || 500) < 500);
+        const code = res.statusCode || 0;
+        finish((code >= 200 && code < 400) || code === 401 || code === 403);
       });
       req.on('error', () => finish(false));
       req.on('timeout', () => {
@@ -3834,13 +4767,76 @@ function isUrlReachable(urlStr, timeoutMs = 2000) {
   });
 }
 
-async function waitForUrl(urlStr, timeoutMs = 45000) {
+function probeRuntimeAuth(urlStr, authProfile = null, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res) => {
+      if (!settled) {
+        settled = true;
+        resolve(res);
+      }
+    };
+    try {
+      const u = new URL(urlStr);
+      const client = u.protocol === 'https:' ? https : http;
+      const loginHosts = [...new Set([...E2E_DEFAULT_LOGIN_HOSTS, ...((authProfile && authProfile.loginHosts) || [])])];
+      const authRoutes = [
+        ...new Set([
+          ...DEFAULT_RULES.authRoutePatterns,
+          ...((authProfile && authProfile.authRoutes) || []),
+          ...((authProfile && authProfile.customAuthRoutes) || [])
+        ])
+      ];
+      const req = client.get(u, { timeout: timeoutMs }, (res) => {
+        const code = res.statusCode || 0;
+        const loc = typeof res.headers.location === 'string' ? res.headers.location : null;
+        res.resume();
+        if (code === 401 || code === 403) {
+          finish({ requiresAuth: true, reason: `HTTP ${code}`, location: loc });
+          return;
+        }
+        if (code >= 300 && code < 400 && loc) {
+          try {
+            const locUrl = new URL(loc, urlStr);
+            const hostLower = locUrl.hostname.toLowerCase();
+            const pathLower = locUrl.pathname.toLowerCase();
+            const hostHit = loginHosts.some((h) => h && hostLower.includes(h.toLowerCase()));
+            const routeHit = authRoutes.some((r) => {
+              const nr = String(r || '').toLowerCase();
+              return nr && (pathLower === nr || pathLower.startsWith(`${nr}/`));
+            });
+            if (hostHit || routeHit) {
+              finish({ requiresAuth: true, reason: `HTTP ${code} -> ${locUrl.pathname}`, location: locUrl.href });
+              return;
+            }
+          } catch {}
+        }
+        finish({ requiresAuth: false, reason: null, location: null });
+      });
+      req.on('error', () => finish({ requiresAuth: false, reason: null, location: null }));
+      req.on('timeout', () => {
+        req.destroy();
+        finish({ requiresAuth: false, reason: null, location: null });
+      });
+    } catch {
+      finish({ requiresAuth: false, reason: null, location: null });
+    }
+  });
+}
+
+async function waitForUrl(urlStr, timeoutMs = 45000, getEarlyFailure = null) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (await isUrlReachable(urlStr, 1500)) return true;
+    const early = getEarlyFailure ? getEarlyFailure() : null;
+    if (early) return { ok: false, failure: early };
+    if (await isUrlReachable(urlStr, 1500)) return { ok: true, failure: null };
+    const afterProbe = getEarlyFailure ? getEarlyFailure() : null;
+    if (afterProbe) return { ok: false, failure: afterProbe };
     await new Promise((r) => setTimeout(r, 500));
+    const afterSleep = getEarlyFailure ? getEarlyFailure() : null;
+    if (afterSleep) return { ok: false, failure: afterSleep };
   }
-  return false;
+  return { ok: false, failure: null };
 }
 
 function detectDevStartCommand(projectDir, preferredPort) {
@@ -3857,50 +4853,160 @@ function detectDevStartCommand(projectDir, preferredPort) {
   return null;
 }
 
+function parseCommandArgv(cmdStr) {
+  if (typeof cmdStr !== 'string' || !cmdStr.trim()) {
+    throw makeCliError('启动命令不能为空', 2);
+  }
+  if (SHELL_METACHAR_RE.test(cmdStr)) {
+    throw makeCliError('拒绝执行含 shell 元字符的启动命令（禁止 ; & | ^ ( ) < > % ! ` $( 换行）', 2);
+  }
+  let argv;
+  try {
+    argv = tokenizeCommand(cmdStr.trim());
+  } catch (err) {
+    throw makeCliError(err.message || '启动命令存在未闭合引号', 2);
+  }
+  if (argv.length === 0) {
+    throw makeCliError('启动命令不能为空', 2);
+  }
+  return argv;
+}
+
+function quoteWinCmdArg(tok) {
+  const s = String(tok);
+  if (SHELL_METACHAR_RE.test(s) || s.includes('"')) {
+    throw makeCliError('拒绝在 Windows ComSpec 中传递含 shell 元字符或双引号的参数', 2);
+  }
+  if (s.length === 0 || /[\s\t]/.test(s)) {
+    const escaped = s.replace(/(\\+)$/, '$1$1');
+    return `"${escaped}"`;
+  }
+  return s;
+}
+
+function resolveSafeSpawnTarget(bin, args = [], opts = {}) {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  if (platform !== 'win32') {
+    return { bin, args, windowsVerbatimArguments: false };
+  }
+  if (
+    /^npm(?:\.cmd)?$/i.test(bin) &&
+    env.npm_execpath &&
+    /\.(?:m?c?js)$/i.test(env.npm_execpath)
+  ) {
+    return { bin: process.execPath, args: [env.npm_execpath, ...args], windowsVerbatimArguments: false };
+  }
+  if (/\.(?:cmd|bat)$|^(?:npm|npx|yarn|pnpm)$/i.test(bin)) {
+    const innerCmd = [bin, ...args].map(quoteWinCmdArg).join(' ');
+    return {
+      bin: env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', `"${innerCmd}"`],
+      windowsVerbatimArguments: true
+    };
+  }
+  return { bin, args, windowsVerbatimArguments: false };
+}
+
 function spawnDetachedServer(cmdStr, cwd, port) {
+  const [rawBin, ...rawArgs] = parseCommandArgv(cmdStr);
+  const target = resolveSafeSpawnTarget(rawBin, rawArgs);
   const logLines = [];
   const pushLog = (chunk) => {
     const lines = String(chunk).split('\n').filter((l) => l.trim());
     logLines.push(...lines);
     if (logLines.length > 20) logLines.splice(0, logLines.length - 20);
   };
-  const child = spawn(cmdStr, {
+  let spawnError = null;
+  let exited = false;
+  let exitCode = null;
+  let exitSignal = null;
+  const child = spawn(target.bin, target.args, {
     cwd,
-    shell: true,
-    detached: process.platform !== 'win32',
+    shell: false,
+    detached: true,
+    ...(target.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, PORT: String(port), BROWSER: 'none' }
   });
+  child.on('error', (err) => {
+    spawnError = err;
+    pushLog(`spawn error (${err.code || 'ERROR'}): ${err.message}`);
+  });
+  child.on('exit', (code, signal) => {
+    exited = true;
+    exitCode = code;
+    exitSignal = signal;
+  });
   child.stdout?.on('data', pushLog);
   child.stderr?.on('data', pushLog);
+  const getFailure = () => {
+    if (spawnError) {
+      return {
+        code: 'SERVER_SPAWN_ERROR',
+        message: `进程启动失败 (${spawnError.code || 'ERROR'}): ${spawnError.message}`
+      };
+    }
+    if (exited) {
+      return {
+        code: 'SERVER_EXITED_EARLY',
+        message: `进程在端口就绪前提前退出 (code=${exitCode}, signal=${exitSignal || 'none'})`
+      };
+    }
+    return null;
+  };
   let killed = false;
   const kill = async () => {
-    if (killed || !child.pid) return;
+    if (killed || !child.pid || spawnError || exited) return;
     killed = true;
+    if (process.platform === 'win32') {
+      try {
+        execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+      } catch {
+        try { child.kill(); } catch {}
+      }
+      return;
+    }
     try {
-      if (process.platform !== 'win32') process.kill(-child.pid, 'SIGTERM');
-      else child.kill('SIGTERM');
+      process.kill(-child.pid, 'SIGTERM');
     } catch {}
     await new Promise((r) => setTimeout(r, 400));
     try {
-      if (process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL');
-      else child.kill('SIGKILL');
+      process.kill(-child.pid, 'SIGKILL');
     } catch {}
   };
-  return { child, getLogs: () => logLines.slice(-15).join('\n'), kill };
+  return { child, getFailure, getLogs: () => redactSensitiveText(logLines.slice(-15).join('\n')), kill };
 }
 
-function buildAuthCaptureScript(channel, oldUrl) {
+function buildAuthCaptureScript(channel, oldUrl, newUrl = '') {
   return `import { chromium } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const OLD_URL = process.env.OLD_URL || ${JSON.stringify(oldUrl)};
+const AUTH_SIDE = (process.env.AUTH_SIDE || '').toLowerCase();
+const DEFAULT_OLD_URL = process.env.OLD_URL || ${JSON.stringify(oldUrl)};
+const DEFAULT_NEW_URL = process.env.NEW_URL || ${JSON.stringify(newUrl || oldUrl)};
+const TARGET_URL = process.env.TARGET_URL || (AUTH_SIDE === 'new' ? DEFAULT_NEW_URL : DEFAULT_OLD_URL);
 const CHANNEL = process.env.PW_CHANNEL || ${JSON.stringify(channel)};
+const BROWSER_PATH = process.env.PARITY_BROWSER_PATH || '';
 const DATA_DIR = process.env.PARITY_DATA_DIR || '.parity';
 const PROFILE_PATH = path.join(DATA_DIR, 'auth-profile.json');
-const AUTH_PATH = path.join(DATA_DIR, 'auth.json');
-const SESSION_PATH = path.join(DATA_DIR, 'auth-session.json');
+const AUTH_FILE_NAME = AUTH_SIDE === 'old' ? 'auth-old.json' : AUTH_SIDE === 'new' ? 'auth-new.json' : 'auth.json';
+const SESSION_FILE_NAME =
+  AUTH_SIDE === 'old' ? 'auth-session-old.json' : AUTH_SIDE === 'new' ? 'auth-session-new.json' : 'auth-session.json';
+const SIDE_SUFFIX = AUTH_SIDE === 'old' ? '-old' : AUTH_SIDE === 'new' ? '-new' : '';
+const AUTH_PATH = path.join(DATA_DIR, AUTH_FILE_NAME);
+const SESSION_PATH = path.join(DATA_DIR, SESSION_FILE_NAME);
+const SHARED_AUTH_PATH = path.join(DATA_DIR, 'auth.json');
+const SHARED_SESSION_PATH = path.join(DATA_DIR, 'auth-session.json');
+
+function lockFilePermissions(filePath) {
+  try {
+    fs.chmodSync(filePath, 0o600);
+  } catch {
+    // Windows NTFS does not support POSIX chmod bits
+  }
+}
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 let profile = {};
@@ -3909,14 +5015,22 @@ try {
 } catch {}
 
 console.log('🔐 检测到项目鉴权画像:', JSON.stringify({
+  side: AUTH_SIDE || 'shared',
+  targetUrl: TARGET_URL,
   mechanisms: profile.mechanisms || ['unknown'],
   localStorageKeys: profile.localStorageKeys || [],
   sessionStorageKeys: profile.sessionStorageKeys || []
 }));
 console.log('👉 请在弹出的浏览器窗口中完成登录，进入业务首页后直接关闭窗口，认证态会自动保存并继续流水线。');
 
-const targetOrigin = new URL(OLD_URL).origin;
-const browser = await chromium.launch({ channel: CHANNEL, headless: false });
+const targetOrigin = new URL(TARGET_URL).origin;
+const launchOpts = { headless: false };
+if (BROWSER_PATH && fs.existsSync(BROWSER_PATH)) {
+  launchOpts.executablePath = BROWSER_PATH;
+} else {
+  launchOpts.channel = CHANNEL;
+}
+const browser = await chromium.launch(launchOpts);
 const context = await browser.newContext();
 const page = await context.newPage();
 
@@ -3928,6 +5042,11 @@ async function snapshotAuth() {
     const curUrl = page.url();
     if (!curUrl || !curUrl.startsWith(targetOrigin)) return;
     await context.storageState({ path: AUTH_PATH });
+    lockFilePermissions(AUTH_PATH);
+    if (!SIDE_SUFFIX || !fs.existsSync(SHARED_AUTH_PATH)) {
+      fs.copyFileSync(AUTH_PATH, SHARED_AUTH_PATH);
+      lockFilePermissions(SHARED_AUTH_PATH);
+    }
     const storeDump = await page.evaluate(() => {
       const ls = {};
       for (let i = 0; i < localStorage.length; i++) {
@@ -3941,7 +5060,13 @@ async function snapshotAuth() {
       }
       return { origin: window.location.origin, localStorage: ls, sessionStorage: ss, capturedAt: new Date().toISOString() };
     });
-    fs.writeFileSync(SESSION_PATH, JSON.stringify(storeDump, null, 2) + '\\n', 'utf8');
+    const payload = JSON.stringify(storeDump, null, 2) + '\\n';
+    fs.writeFileSync(SESSION_PATH, payload, 'utf8');
+    lockFilePermissions(SESSION_PATH);
+    if (!SIDE_SUFFIX || !fs.existsSync(SHARED_SESSION_PATH)) {
+      fs.writeFileSync(SHARED_SESSION_PATH, payload, 'utf8');
+      lockFilePermissions(SHARED_SESSION_PATH);
+    }
   } catch {
   } finally {
     saving = false;
@@ -3952,7 +5077,7 @@ page.on('load', () => { void snapshotAuth(); });
 page.on('framenavigated', () => { void snapshotAuth(); });
 const timer = setInterval(() => { void snapshotAuth(); }, 1500);
 
-await page.goto(OLD_URL, { waitUntil: 'domcontentloaded' }).catch(() => {});
+await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded' }).catch(() => {});
 
 await new Promise((resolve) => {
   page.on('close', resolve);
@@ -3964,23 +5089,214 @@ console.log('✅ 认证态采集完成:', fs.existsSync(AUTH_PATH) ? AUTH_PATH :
 `;
 }
 
+function buildRunE2eScript() {
+  return `import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+
+const SHELL_METACHAR_RE = /[;&|^()<>%!\`\\r\\n]|\\$\\(/;
+const action = process.argv[2] || '';
+const extraArgs = process.argv.slice(3);
+const configPath = path.resolve('.parity', 'e2e-config.json');
+
+if (!fs.existsSync(configPath)) {
+  console.error('❌ 缺少 .parity/e2e-config.json，请先在业务仓库运行 parity.mjs e2e-init');
+  process.exit(1);
+}
+
+const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+
+function quoteWinCmdArg(tok) {
+  const s = String(tok);
+  if (SHELL_METACHAR_RE.test(s) || s.includes('"')) {
+    console.error('❌ 拒绝在 Windows ComSpec 中传递含 shell 元字符或双引号的参数');
+    process.exit(2);
+  }
+  if (s.length === 0 || /[\\s\\t]/.test(s)) {
+    const escaped = s.replace(/(\\\\+)$/, '$1$1');
+    return \`"\${escaped}"\`;
+  }
+  return s;
+}
+
+function resolveSpawn(bin, args) {
+  if (process.platform !== 'win32') return { bin, args, windowsVerbatimArguments: false };
+  if (
+    /^npm(?:\\.cmd)?$/i.test(bin) &&
+    process.env.npm_execpath &&
+    /\\.(?:m?c?js)$/i.test(process.env.npm_execpath)
+  ) {
+    return { bin: process.execPath, args: [process.env.npm_execpath, ...args], windowsVerbatimArguments: false };
+  }
+  if (/\\.(?:cmd|bat)$|^(?:npm|npx|yarn|pnpm)$/i.test(bin)) {
+    const innerCmd = [bin, ...args].map(quoteWinCmdArg).join(' ');
+    return {
+      bin: process.env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', \`"\${innerCmd}"\`],
+      windowsVerbatimArguments: true
+    };
+  }
+  return { bin, args, windowsVerbatimArguments: false };
+}
+
+function runPlaywright(pwArgs, extraEnv = {}) {
+  const env = { ...process.env, ...extraEnv };
+  const cliCandidates = [
+    path.resolve('node_modules/@playwright/test/cli.js'),
+    path.resolve('node_modules/playwright/cli.js')
+  ];
+  for (const cliJs of cliCandidates) {
+    if (fs.existsSync(cliJs)) {
+      const res = spawnSync(process.execPath, [cliJs, ...pwArgs], { stdio: 'inherit', shell: false, env });
+      process.exit(res.status ?? 1);
+    }
+  }
+  const target = resolveSpawn('npx', ['playwright', ...pwArgs]);
+  const res = spawnSync(target.bin, target.args, {
+    stdio: 'inherit',
+    shell: false,
+    ...(target.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+    env
+  });
+  process.exit(res.status ?? 1);
+}
+
+const baseEnv = {
+  OLD_URL: process.env.OLD_URL || config.oldUrl,
+  NEW_URL: process.env.NEW_URL || config.newUrl,
+  PW_CHANNEL: process.env.PW_CHANNEL || config.channel,
+  PARITY_API_REGEX: process.env.PARITY_API_REGEX || config.apiRegex
+};
+
+switch (action) {
+  case 'install': {
+    const target = resolveSpawn('npm', [
+      'install',
+      '-D',
+      '@playwright/test',
+      '--ignore-scripts',
+      '--no-audit',
+      '--no-fund'
+    ]);
+    const res = spawnSync(target.bin, target.args, {
+      stdio: 'inherit',
+      shell: false,
+      ...(target.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+      env: { ...process.env, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' }
+    });
+    process.exit(res.status ?? 1);
+    break;
+  }
+  case 'auth': {
+    const side = (process.env.AUTH_SIDE || 'old').toLowerCase();
+    const targetUrl = process.env.TARGET_URL || (side === 'new' ? baseEnv.NEW_URL : baseEnv.OLD_URL);
+    const res = spawnSync(process.execPath, ['auth-capture.mjs', ...extraArgs], {
+      stdio: 'inherit',
+      shell: false,
+      env: { ...baseEnv, AUTH_SIDE: side, TARGET_URL: targetUrl }
+    });
+    process.exit(res.status ?? 1);
+    break;
+  }
+  case 'codegen': {
+    const storagePath = fs.existsSync('.parity/auth-old.json') ? '.parity/auth-old.json' : '.parity/auth.json';
+    const pwArgs = ['codegen', \`--channel=\${baseEnv.PW_CHANNEL}\`];
+    if (fs.existsSync(storagePath)) pwArgs.push(\`--load-storage=\${storagePath}\`);
+    pwArgs.push(baseEnv.OLD_URL, ...extraArgs);
+    runPlaywright(pwArgs, baseEnv);
+    break;
+  }
+  case 'record': {
+    runPlaywright(['test', ...extraArgs], { ...baseEnv, PARITY_MODE: 'record' });
+    break;
+  }
+  case 'verify': {
+    runPlaywright(['test', ...extraArgs], { ...baseEnv, PARITY_MODE: 'verify' });
+    break;
+  }
+  case 'verify:headed': {
+    runPlaywright(['test', '--headed', ...extraArgs], {
+      ...baseEnv,
+      PARITY_MODE: 'verify',
+      PARITY_HEADED: '1'
+    });
+    break;
+  }
+  default:
+    console.error('用法: node run-e2e.mjs <install|auth|codegen|record|verify|verify:headed>');
+    process.exit(1);
+}
+`;
+}
+
+function validateE2eUrl(urlStr, label, allowRemote = false) {
+  let u;
+  try {
+    u = new URL(urlStr);
+  } catch {
+    throw makeCliError(`无效的 ${label} URL: ${urlStr}`, 2);
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw makeCliError(`${label} 仅支持 http: 或 https: 协议: ${urlStr}`, 2);
+  }
+  const host = u.hostname.toLowerCase();
+  if (!LOOPBACK_HOSTS.has(host) && !allowRemote) {
+    throw makeCliError(
+      `拒绝访问非回环地址 ${label}: ${urlStr}（默认仅允许 localhost / 127.0.0.1 / ::1；如确需远程地址，请显式传 --allow-remote-url）`,
+      2
+    );
+  }
+  return urlStr;
+}
+
 function resolveDefaultUrls(flags, authProfile) {
   const oldPort = authProfile?.detectedPorts?.oldPort || 3000;
   let newPort = authProfile?.detectedPorts?.newPort || 5173;
   if (newPort === oldPort) newPort = oldPort === 5173 ? 5174 : 5173;
-  return {
-    oldUrl: flags['old-url'] || `http://localhost:${oldPort}`,
-    newUrl: flags['new-url'] || `http://localhost:${newPort}`
-  };
+  const allowRemote = Boolean(flags['allow-remote-url']);
+  const oldUrl = validateE2eUrl(flags['old-url'] || `http://localhost:${oldPort}`, '--old-url', allowRemote);
+  const newUrl = validateE2eUrl(flags['new-url'] || `http://localhost:${newPort}`, '--new-url', allowRemote);
+  return { oldUrl, newUrl };
 }
 
 function cmdE2eInit(flags = {}) {
+  const dirInfo = resolveTargetDirInfo(flags.dir || '../parity-e2e', CWD);
+  const { targetDir, relTarget, isSameAsCwd, isInsideRepo } = dirInfo;
+  if (isSameAsCwd) {
+    throw makeCliError('拒绝将 E2E 目录初始化到当前业务仓库根目录（--dir 不能为 .）', 2);
+  }
+  if (isInsideRepo && !flags['allow-inside-repo']) {
+    throw makeCliError(
+      `拒绝将 E2E 目录初始化到业务仓库内部 (${relTarget})；请使用仓库外目录（如 ../parity-e2e）或显式传 --allow-inside-repo`,
+      2
+    );
+  }
+
+  const pkgPath = path.join(targetDir, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    let existingPkg;
+    try {
+      existingPkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    } catch {
+      throw makeCliError(`目标目录已存在无法解析的 package.json，拒绝覆盖: ${pkgPath}`, 2);
+    }
+    const isParityE2ePkg =
+      Boolean(existingPkg && existingPkg.$parityE2e === true) ||
+      Boolean(existingPkg && existingPkg.name === 'parity-e2e-runner');
+    if (!isParityE2ePkg) {
+      throw makeCliError(
+        `目标目录已存在业务 package.json（缺少 "$parityE2e": true 且 name 不是 "parity-e2e-runner"），即使使用 --force 也拒绝覆盖: ${pkgPath}`,
+        2
+      );
+    }
+  }
+
   const config = readJson(CONFIG_PATH, detectEnvironment());
   const rules = readJson(RULES_PATH, DEFAULT_RULES);
-  const authProfile = detectProjectAuthProfile(config);
+  const authProfile = detectProjectAuthProfile(config, {
+    refresh: Boolean(flags['refresh-auth-profile'])
+  });
   const derivedApiRegex = deriveE2eApiRegex(rules, authProfile);
-  const targetDir = path.resolve(CWD, flags.dir || '../parity-e2e');
-  const relTarget = path.relative(CWD, targetDir) || targetDir;
   const channel = flags.channel || detectLocalBrowserChannel();
   const { oldUrl, newUrl } = resolveDefaultUrls(flags, authProfile);
   const force = Boolean(flags.force);
@@ -3990,36 +5306,55 @@ function cmdE2eInit(flags = {}) {
 
   ensureDir(targetDir);
   ensureDir(path.join(targetDir, '.parity'));
-  writeJson(path.join(targetDir, '.parity/auth-profile.json'), authProfile);
 
   const created = [];
   const skipped = [];
 
-  const writeIfAllowed = (fileName, content) => {
+  const writeIfAllowed = (fileName, content, allowOverwrite = false) => {
     const dest = path.join(targetDir, fileName);
-    if (fs.existsSync(dest) && !force) {
+    if (fs.existsSync(dest) && !force && !allowOverwrite) {
       skipped.push(fileName);
       return;
     }
+    ensureDir(path.dirname(dest));
     fs.writeFileSync(dest, content, 'utf8');
     created.push(fileName);
   };
 
-  const escapedRegex = derivedApiRegex.replace(/'/g, "'\\''");
+  writeIfAllowed(
+    '.parity/auth-profile.json',
+    JSON.stringify(authProfile, null, 2) + '\n',
+    Boolean(flags['refresh-auth-profile'])
+  );
+  writeIfAllowed(
+    '.parity/e2e-config.json',
+    JSON.stringify(
+      {
+        oldUrl,
+        newUrl,
+        channel,
+        apiRegex: derivedApiRegex
+      },
+      null,
+      2
+    ) + '\n'
+  );
+
   const pkgContent =
     JSON.stringify(
       {
+        $parityE2e: true,
         name: 'parity-e2e-runner',
         private: true,
         type: 'module',
-        version: '1.0.0',
+        version: '1.1.0',
         scripts: {
-          'install:pw': 'PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -D @playwright/test',
-          auth: `OLD_URL=${oldUrl} PW_CHANNEL=${channel} node auth-capture.mjs`,
-          codegen: `npx playwright codegen --channel=${channel} --load-storage=.parity/auth.json ${oldUrl}`,
-          record: `PARITY_MODE=record OLD_URL=${oldUrl} PW_CHANNEL=${channel} PARITY_API_REGEX='${escapedRegex}' npx playwright test`,
-          verify: `PARITY_MODE=verify NEW_URL=${newUrl} PW_CHANNEL=${channel} PARITY_API_REGEX='${escapedRegex}' npx playwright test`,
-          'verify:headed': `PARITY_MODE=verify NEW_URL=${newUrl} PW_CHANNEL=${channel} PARITY_API_REGEX='${escapedRegex}' npx playwright test --headed`
+          install: 'node run-e2e.mjs install',
+          auth: 'node run-e2e.mjs auth',
+          codegen: 'node run-e2e.mjs codegen',
+          record: 'node run-e2e.mjs record',
+          verify: 'node run-e2e.mjs verify',
+          'verify:headed': 'node run-e2e.mjs verify:headed'
         }
       },
       null,
@@ -4027,7 +5362,8 @@ function cmdE2eInit(flags = {}) {
     ) + '\n';
   writeIfAllowed('package.json', pkgContent);
 
-  writeIfAllowed('auth-capture.mjs', buildAuthCaptureScript(channel, oldUrl));
+  writeIfAllowed('run-e2e.mjs', buildRunE2eScript());
+  writeIfAllowed('auth-capture.mjs', buildAuthCaptureScript(channel, oldUrl, newUrl));
 
   const pwConfigContent = `import { defineConfig } from '@playwright/test';
 
@@ -4037,7 +5373,7 @@ export default defineConfig({
   timeout: 60_000,
   retries: 0,
   use: {
-    headless: true
+    headless: process.env.PARITY_HEADED !== '1'
   }
 });
 `;
@@ -4046,8 +5382,7 @@ export default defineConfig({
   const specSrc = path.join(SCRIPT_DIR, 'parity-e2e.spec.ts');
   const specDest = path.join(targetDir, 'parity-e2e.spec.ts');
   if (!fs.existsSync(specSrc)) {
-    console.error(`❌ 未找到 E2E 模板文件: ${specSrc}`);
-    process.exit(1);
+    throw makeCliError(`未找到 E2E 模板文件: ${specSrc}`, 1);
   }
   if (fs.existsSync(specDest) && !force) {
     skipped.push('parity-e2e.spec.ts');
@@ -4058,7 +5393,20 @@ export default defineConfig({
 
   writeIfAllowed(
     '.gitignore',
-    `node_modules/\n.parity/auth.json\n.parity/auth-session.json\ntest-results/\nplaywright-report/\n`
+    [
+      'node_modules/',
+      '.parity/har/',
+      '.parity/golden/',
+      '.parity/auth-profile.json',
+      '.parity/auth.json',
+      '.parity/auth-old.json',
+      '.parity/auth-new.json',
+      '.parity/auth-session.json',
+      '.parity/auth-session-old.json',
+      '.parity/auth-session-new.json',
+      'test-results/',
+      'playwright-report/'
+    ].join('\n') + '\n'
   );
 
   const layer1List = layer1Mods.length
@@ -4067,6 +5415,7 @@ export default defineConfig({
   const guideContent = `# 仓库外独立 Playwright 双端黑盒对拍指南（Option B）
 
 本目录独立于业务仓库之外，**不修改业务仓库的 \`package.json\` 或 lockfile**，并通过 \`PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1\` 跳过浏览器下载、直接复用本机 \`${channel}\`。
+所有脚本均通过 \`run-e2e.mjs\` 跨平台调度，兼容 macOS / Linux / Windows PowerShell / CMD（无 POSIX \`KEY=val\` 前缀与单引号依赖）。
 
 ## 自动探测的项目鉴权画像（已写入 \`.parity/e2e-auth-profile.json\`）
 - 鉴权方式：\`${authProfile.mechanisms.join(', ')}\`（需登录：\`${authProfile.needsAuth ? '是' : '否'}\`，Cookie：\`${authProfile.usesCookies ? '是' : '否'}\`）
@@ -4079,13 +5428,20 @@ export default defineConfig({
 \`\`\`bash
 node .github/skills/migrate-core/scripts/parity.mjs e2e-run
 \`\`\`
-仅当项目需要登录且尚无认证态（或检测跳回登录页）时，会自动弹出本机 \`${channel}\` 浏览器，你完成登录后关窗即可自动续跑。
+仅当项目需要登录且尚无认证态（或检测跳回登录页 / API 返回 401/403 / 出现密码框）时，会自动弹出本机 \`${channel}\` 浏览器，你完成登录后关窗即可自动续跑。
 
-## 手动调试命令（可选）
-- 安装：\`cd ${relTarget} && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -D @playwright/test\`
-- 重录认证态（含 \`sessionStorage\`）：\`npm run auth\`
+## 手动调试命令（跨平台，可选）
+- 安装：\`cd ${relTarget} && npm run install\`
+- 重录认证态（含 \`sessionStorage\`，支持 \`AUTH_SIDE=old|new\` 与 \`TARGET_URL\`）：\`npm run auth\`
 - 录老分支：\`npm run record\`（\`${oldUrl}\`）
 - 验新分支：\`npm run verify\`（\`${newUrl}\`）
+- 有头调试：\`npm run verify:headed\`
+
+## 离线 / 内网隔离（Air-Gapped）环境配置
+1. 提前在有网环境下载 \`@playwright/test\` 离线包或准备内部 npm registry，然后在 \`${relTarget}\` 执行：
+   \`PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -D @playwright/test --ignore-scripts --no-audit --no-fund\`
+2. 若本机 Chrome / Edge / Chromium 不在默认安装目录或 Linux \`PATH\` 中，设置环境变量 \`PARITY_BROWSER_PATH\` 指向可执行文件绝对路径。
+3. 执行 \`parity.mjs e2e-run\` 时附带 \`--no-install\`，跳过在线安装检测。
 
 ## 推荐优先覆盖的第 1 层核心页面模块
 ${layer1List}
@@ -4105,134 +5461,348 @@ ${layer1List}
     });
   }
 
-  console.log(`✅ 仓库外 Playwright 独立对拍目录已就绪: ${relTarget}（业务仓库 package.json 零改动）`);
-  console.log(`   鉴权画像: ${authProfile.mechanisms.join(', ')} (needsAuth=${authProfile.needsAuth}) | 浏览器: ${channel} | API正则: ${derivedApiRegex}`);
-  console.log(`   新建/更新: ${created.join(', ') || '无'} | 已存在跳过: ${skipped.join(', ') || '无'}`);
-  console.log(`   一键开跑: node .github/skills/migrate-core/scripts/parity.mjs e2e-run`);
+  const log = (...args) => {
+    if (!flags.json) console.log(...args);
+  };
+  log(`✅ 仓库外 Playwright 独立对拍目录已就绪: ${relTarget}（业务仓库 package.json 零改动）`);
+  log(`   鉴权画像: ${authProfile.mechanisms.join(', ')} (needsAuth=${authProfile.needsAuth}) | 浏览器: ${channel} | API正则: ${derivedApiRegex}`);
+  log(`   新建/更新: ${created.join(', ') || '无'} | 已存在跳过: ${skipped.join(', ') || '无'}`);
+  log(`   一键开跑: node .github/skills/migrate-core/scripts/parity.mjs e2e-run`);
 }
 
 function writeE2eReport({ status, mode, relTarget, channel, oldUrl, newUrl, derivedApiRegex, authProfile, output }) {
   ensureDir(PARITY_DIR);
+  const redactedOutput = redactSensitiveText(output || '(无输出)').slice(-12000);
   const lines = [
     '# 仓库外 Playwright 双端黑盒对拍报告（E2E）',
     '',
     `- 时间：\`${new Date().toISOString()}\``,
     `- 状态：**${status}** | 模式：\`${mode}\` | 目录：\`${relTarget}\``,
-    `- 浏览器：\`${channel}\` | 老分支：\`${oldUrl}\` | 新分支：\`${newUrl}\``,
+    `- 浏览器：\`${channel}\` | 老分支：\`${redactSensitiveText(oldUrl)}\` | 新分支：\`${redactSensitiveText(newUrl)}\``,
     `- API 匹配正则：\`${derivedApiRegex}\``,
     `- 鉴权画像：\`${authProfile.mechanisms.join(', ')}\` (needsAuth: \`${authProfile.needsAuth}\`, localStorageKeys: ${authProfile.localStorageKeys.length}, sessionStorageKeys: ${authProfile.sessionStorageKeys.length})`,
     '',
     '## 执行输出',
     '```text',
-    (output || '(无输出)').slice(-12000),
+    redactedOutput,
     '```'
   ];
-  fs.writeFileSync(E2E_REPORT_PATH, lines.join('\n') + '\n', 'utf8');
+  fs.writeFileSync(E2E_REPORT_PATH, redactSensitiveText(lines.join('\n') + '\n'), 'utf8');
+}
+
+function validateGoldenManifest(targetDir, currentLegacyHead, allowStaleGolden) {
+  const manifestPath = path.join(targetDir, '.parity/golden/manifest.json');
+  if (!fs.existsSync(manifestPath)) {
+    return {
+      ok: false,
+      error: `缺少金标准清单 .parity/golden/manifest.json（${manifestPath}），请先运行 parity.mjs e2e-run --mode record`
+    };
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  } catch (err) {
+    return { ok: false, error: `金标准清单解析失败: ${err.message}` };
+  }
+  if (!manifest || manifest.schemaVersion !== 2) {
+    return {
+      ok: false,
+      error: `金标准清单 schemaVersion 无效（期望 2，实际 ${manifest?.schemaVersion}），请重录 --mode record`
+    };
+  }
+  const caseEntries = manifest.cases && typeof manifest.cases === 'object' ? Object.entries(manifest.cases) : [];
+  if (caseEntries.length < 1) {
+    return { ok: false, error: '金标准清单至少需要 1 条已录制用例，请先运行 parity.mjs e2e-run --mode record' };
+  }
+  if (currentLegacyHead) {
+    const issues = [];
+    if (!manifest.legacyHead) {
+      issues.push('manifest.legacyHead 缺失或为 null');
+    } else if (manifest.legacyHead !== currentLegacyHead) {
+      issues.push(`manifest.legacyHead=${String(manifest.legacyHead).slice(0, 7)} != 当前 legacy HEAD=${currentLegacyHead.slice(0, 7)}`);
+    }
+    for (const [caseName, entry] of caseEntries) {
+      const caseHead = entry && typeof entry === 'object' ? entry.legacyHead : null;
+      if (!caseHead) {
+        issues.push(`用例 ${caseName} 缺少 legacyHead`);
+      } else if (caseHead !== currentLegacyHead) {
+        issues.push(`用例 ${caseName} legacyHead=${String(caseHead).slice(0, 7)} != ${currentLegacyHead.slice(0, 7)}`);
+      }
+    }
+    if (issues.length > 0) {
+      const msg = `金标准已过期或缺少基线 SHA（${issues.join('; ')}）`;
+      if (!allowStaleGolden) {
+        return { ok: false, error: `${msg}；请重录 --mode record 或显式传 --allow-stale-golden` };
+      }
+      console.warn(`⚠️ ${msg}，已通过 --allow-stale-golden 继续校验。`);
+      return { ok: true, warning: msg };
+    }
+  }
+  return { ok: true, warning: null };
 }
 
 async function cmdE2eRun(flags = {}) {
   const mode = flags.mode || 'all';
   if (!['all', 'auth', 'record', 'verify'].includes(mode)) {
-    console.error(`❌ 无效的 --mode: ${mode}（仅支持 all|auth|record|verify）`);
-    process.exit(1);
+    throw makeCliError(`无效的 --mode: ${mode}（仅支持 all|auth|record|verify）`, 1);
   }
+  const dirInfo = resolveTargetDirInfo(flags.dir || '../parity-e2e', CWD);
+  const { targetDir, relTarget, isSameAsCwd, isInsideRepo } = dirInfo;
+  if (isSameAsCwd) {
+    throw makeCliError('拒绝将 E2E 目录指向当前业务仓库根目录（--dir 不能为 .）', 2);
+  }
+  if (isInsideRepo && !flags['allow-inside-repo']) {
+    throw makeCliError(
+      `拒绝将 E2E 目录指向业务仓库内部 (${relTarget})；请使用仓库外目录（如 ../parity-e2e）或显式传 --allow-inside-repo`,
+      2
+    );
+  }
+  if (flags['old-cmd']) parseCommandArgv(flags['old-cmd']);
+  if (flags['new-cmd']) parseCommandArgv(flags['new-cmd']);
+
   const config = readJson(CONFIG_PATH, detectEnvironment());
   const rules = readJson(RULES_PATH, DEFAULT_RULES);
-  const authProfile = detectProjectAuthProfile(config);
+  const authProfile = detectProjectAuthProfile(config, {
+    refresh: Boolean(flags['refresh-auth-profile'])
+  });
   const derivedApiRegex = deriveE2eApiRegex(rules, authProfile);
-  const targetDir = path.resolve(CWD, flags.dir || '../parity-e2e');
-  const relTarget = path.relative(CWD, targetDir) || targetDir;
   const channel = flags.channel || detectLocalBrowserChannel();
   const { oldUrl, newUrl } = resolveDefaultUrls(flags, authProfile);
+  const currentLegacyHead = getLegacyHead(config);
+  const allowRealWrites = Boolean(flags['allow-real-writes'] || authProfile.allowRealWrites);
+  const allowStaleGolden = Boolean(flags['allow-stale-golden']);
 
   if (
     !fs.existsSync(path.join(targetDir, 'parity-e2e.spec.ts')) ||
     !fs.existsSync(path.join(targetDir, 'auth-capture.mjs')) ||
-    !fs.existsSync(path.join(targetDir, 'package.json'))
+    !fs.existsSync(path.join(targetDir, 'package.json')) ||
+    !fs.existsSync(path.join(targetDir, 'run-e2e.mjs'))
   ) {
-    cmdE2eInit({ ...flags, dir: flags.dir || '../parity-e2e', channel, 'old-url': oldUrl, 'new-url': newUrl });
+    cmdE2eInit({
+      ...flags,
+      dir: flags.dir || '../parity-e2e',
+      channel,
+      'old-url': oldUrl,
+      'new-url': newUrl,
+      'refresh-auth-profile': false
+    });
   }
   ensureDir(path.join(targetDir, '.parity'));
   writeJson(path.join(targetDir, '.parity/auth-profile.json'), authProfile);
+  writeJson(path.join(targetDir, '.parity/e2e-config.json'), {
+    oldUrl,
+    newUrl,
+    channel,
+    apiRegex: derivedApiRegex
+  });
 
   const pwPkgMarker = path.join(targetDir, 'node_modules/@playwright/test/package.json');
+  const pwCliCandidates = [
+    path.join(targetDir, 'node_modules/@playwright/test/cli.js'),
+    path.join(targetDir, 'node_modules/playwright/cli.js')
+  ];
   const pwBinName = process.platform === 'win32' ? 'playwright.cmd' : 'playwright';
   const pwLocalBin = path.join(targetDir, 'node_modules/.bin', pwBinName);
 
-  if (!fs.existsSync(pwPkgMarker) && !fs.existsSync(pwLocalBin) && !flags['no-install']) {
-    console.log(`📦 正在仓库外独立目录 ${relTarget} 自动安装 @playwright/test（跳过浏览器下载，业务仓库 package.json 零改动）...`);
-    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    const installRes = spawnSync(npmCmd, ['install', '-D', '@playwright/test'], {
+  const log = (...args) => {
+    if (!flags.json) console.log(...args);
+  };
+  if (
+    !fs.existsSync(pwPkgMarker) &&
+    !pwCliCandidates.some((p) => fs.existsSync(p)) &&
+    !fs.existsSync(pwLocalBin) &&
+    !flags['no-install']
+  ) {
+    log(`📦 正在仓库外独立目录 ${relTarget} 自动安装 @playwright/test（跳过浏览器下载，业务仓库 package.json 零改动）...`);
+    const installTarget = resolveSafeSpawnTarget('npm', [
+      'install',
+      '-D',
+      '@playwright/test',
+      '--ignore-scripts',
+      '--no-audit',
+      '--no-fund'
+    ]);
+    const installRes = spawnSync(installTarget.bin, installTarget.args, {
       cwd: targetDir,
+      shell: false,
+      ...(installTarget.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       stdio: 'inherit',
       env: { ...process.env, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' }
     });
     if (installRes.status !== 0) {
-      console.error(`❌ 在 ${relTarget} 安装 @playwright/test 失败，请检查 npm registry 是否可访问该包。`);
-      process.exit(1);
+      throw makeCliError(`在 ${relTarget} 安装 @playwright/test 失败，请检查 npm registry 是否可访问该包。`, 1);
     }
   }
 
   const runPw = (args, extraEnv = {}, inheritStdio = false) => {
     const env = { ...process.env, ...extraEnv };
+    const stdio = inheritStdio ? 'inherit' : 'pipe';
+    for (const cliJs of pwCliCandidates) {
+      if (fs.existsSync(cliJs)) {
+        return spawnSync(process.execPath, [cliJs, ...args], {
+          cwd: targetDir,
+          env,
+          shell: false,
+          encoding: 'utf8',
+          stdio
+        });
+      }
+    }
     if (fs.existsSync(pwLocalBin)) {
-      return spawnSync(pwLocalBin, args, {
+      const target = resolveSafeSpawnTarget(pwLocalBin, args);
+      return spawnSync(target.bin, target.args, {
         cwd: targetDir,
         env,
+        shell: false,
+        ...(target.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
         encoding: 'utf8',
-        stdio: inheritStdio ? 'inherit' : 'pipe'
+        stdio
       });
     }
-    const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-    return spawnSync(npxCmd, ['playwright', ...args], {
+    const target = resolveSafeSpawnTarget('npx', ['playwright', ...args]);
+    return spawnSync(target.bin, target.args, {
       cwd: targetDir,
       env,
+      shell: false,
+      ...(target.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       encoding: 'utf8',
-      stdio: inheritStdio ? 'inherit' : 'pipe'
+      stdio
     });
   };
 
   const spawnedServers = [];
+  let combinedOutput = '';
+  let reauthed = false;
+
+  const finalizeAndReport = ({ status, exitCode, historyAction, output, warning = null }) => {
+    writeE2eReport({
+      status,
+      mode,
+      relTarget,
+      channel,
+      oldUrl,
+      newUrl,
+      derivedApiRegex,
+      authProfile,
+      output
+    });
+    if (historyAction) {
+      appendHistory(historyAction, {
+        mode,
+        status,
+        dir: relTarget,
+        channel,
+        authMechanisms: authProfile.mechanisms,
+        reauthed
+      });
+    }
+    const summaryPayload = {
+      status,
+      mode,
+      dir: relTarget,
+      channel,
+      oldUrl,
+      newUrl,
+      apiRegex: derivedApiRegex,
+      authMechanisms: authProfile.mechanisms,
+      reauthed,
+      ...(warning ? { warning } : {}),
+      reportPath: '.parity/e2e-report.md'
+    };
+    if (flags.json) {
+      console.log(JSON.stringify(summaryPayload, null, 2));
+    } else if (exitCode === 0) {
+      console.log(
+        status === 'RECORDED'
+          ? '✅ 老分支 Playwright 金标准录制完成！报告: .parity/e2e-report.md'
+          : '✅ 双端 Playwright 黑盒对拍通过！报告: .parity/e2e-report.md'
+      );
+    } else {
+      console.error(`❌ 双端 Playwright 黑盒对拍失败 (${status})，详见 .parity/e2e-report.md`);
+    }
+    process.exitCode = exitCode;
+  };
+
   const ensureServer = async (label, urlStr, projectDir, customCmd) => {
-    if (await isUrlReachable(urlStr)) {
-      console.log(`✅ ${label} 已就绪: ${urlStr}`);
+    const alreadyReachable = await isUrlReachable(urlStr);
+    if (alreadyReachable) {
+      if (!flags['reuse-running'] && !flags['no-autostart']) {
+        throw makeE2eError(
+          'PORT_ALREADY_IN_USE',
+          'SERVER_FAILED',
+          `PORT_ALREADY_IN_USE: ${label} 端口已被占用 (${urlStr})；为避免误用陈旧服务，请先释放端口，或显式传 --reuse-running / --no-autostart`,
+          4,
+          'E2E_SERVER_FAILED'
+        );
+      }
+      log(`✅ ${label} 已就绪（复用运行中服务）: ${urlStr}`);
       return;
     }
     if (flags['no-autostart']) {
-      console.error(`❌ ${label} 未运行 (${urlStr})，且已指定 --no-autostart`);
-      process.exit(4);
+      throw makeE2eError(
+        'SERVER_NOT_RUNNING',
+        'SERVER_FAILED',
+        `${label} 未就绪 (${urlStr})，且已指定 --no-autostart`,
+        4,
+        'E2E_SERVER_FAILED'
+      );
     }
     const port = new URL(urlStr).port || (urlStr.startsWith('https:') ? '443' : '80');
     const cmdStr = customCmd || detectDevStartCommand(projectDir, port);
     if (!cmdStr) {
-      console.error(`❌ 未在 ${projectDir} 检测到 dev/start 启动脚本，请手动启动 ${label} 至 ${urlStr} 或传 --old-cmd/--new-cmd`);
-      process.exit(4);
+      throw makeE2eError(
+        'START_CMD_MISSING',
+        'SERVER_FAILED',
+        `未在 ${projectDir} 检测到 dev/start 启动脚本，请手动启动 ${label} 至 ${urlStr} 或传 --old-cmd/--new-cmd`,
+        4,
+        'E2E_SERVER_FAILED'
+      );
     }
-    console.log(`🚀 正在自动启动 ${label}: ${cmdStr} (${urlStr})`);
+    log(`🚀 正在自动启动 ${label}: ${cmdStr} (${urlStr})`);
     const srv = spawnDetachedServer(cmdStr, projectDir, port);
     spawnedServers.push(srv);
-    const ok = await waitForUrl(urlStr, 45000);
-    if (!ok) {
+    const waitRes = await waitForUrl(urlStr, 45000, () => srv.getFailure());
+    if (!waitRes.ok) {
       await srv.kill();
       const idx = spawnedServers.indexOf(srv);
       if (idx !== -1) spawnedServers.splice(idx, 1);
-      console.error(`❌ ${label} 启动超时 (${urlStr})。\n最近输出:\n${srv.getLogs()}`);
-      console.error(`   提示：若老分支需要特定旧版 Node 环境，请手动启动 ${label} 至 ${urlStr} 后重试 e2e-run。`);
-      process.exit(4);
+      const errCode = waitRes.failure?.code || 'SERVER_TIMEOUT';
+      const detail = waitRes.failure ? waitRes.failure.message : `启动超时 (${urlStr})`;
+      const logs = srv.getLogs();
+      throw makeE2eError(
+        errCode,
+        'SERVER_FAILED',
+        `${label} ${detail}。\n最近输出:\n${logs || '(无输出)'}\n提示：若老分支需要特定旧版 Node 环境，请手动启动 ${label} 至 ${urlStr} 后加 --reuse-running 重试。`,
+        4,
+        'E2E_SERVER_FAILED'
+      );
     }
-    console.log(`✅ ${label} 启动完成: ${urlStr}`);
+    log(`✅ ${label} 启动完成: ${urlStr}`);
   };
 
-  const runAuthCapture = () => {
-    console.log(`🔐 检测到认证机制 [${authProfile.mechanisms.join(', ')}]，正在打开本机 ${channel} 浏览器采集登录态（关窗自动继续）...`);
-    const capRes = spawnSync('node', ['auth-capture.mjs'], {
+  const runAuthCapture = (side = 'old', targetUrl = oldUrl) => {
+    log(`🔐 检测到认证机制 [${authProfile.mechanisms.join(', ')}]，正在打开本机 ${channel} 浏览器采集 ${side} 端登录态（关窗自动继续）...`);
+    const capRes = spawnSync(process.execPath, ['auth-capture.mjs'], {
       cwd: targetDir,
+      shell: false,
       stdio: 'inherit',
-      env: { ...process.env, OLD_URL: oldUrl, PW_CHANNEL: channel }
+      env: {
+        ...process.env,
+        AUTH_SIDE: side,
+        TARGET_URL: targetUrl,
+        OLD_URL: oldUrl,
+        NEW_URL: newUrl,
+        PW_CHANNEL: channel
+      }
     });
     if (capRes.status !== 0) {
-      console.error(`❌ 认证态采集异常退出（code=${capRes.status}）。`);
-      process.exit(2);
+      throw makeE2eError(
+        'AUTH_CAPTURE_FAILED',
+        'AUTH_FAILED',
+        `认证态采集异常退出（side=${side}, code=${capRes.status}）。`,
+        5,
+        'E2E_AUTH_FAILED'
+      );
     }
   };
 
@@ -4240,6 +5810,11 @@ async function cmdE2eRun(flags = {}) {
     OLD_URL: oldUrl,
     NEW_URL: newUrl,
     PW_CHANNEL: channel,
+    ...(flags.headed ? { PARITY_HEADED: '1' } : {}),
+    ...(allowRealWrites ? { PARITY_ALLOW_REAL_WRITES: '1' } : {}),
+    ...(allowStaleGolden ? { PARITY_ALLOW_STALE_GOLDEN: '1' } : {}),
+    ...(currentLegacyHead ? { PARITY_LEGACY_HEAD: currentLegacyHead } : {}),
+    ...(process.env.PARITY_BROWSER_PATH ? { PARITY_BROWSER_PATH: process.env.PARITY_BROWSER_PATH } : {}),
     ...(process.env.PARITY_API_MATCH || process.env.PARITY_API_GLOB || process.env.PARITY_API_REGEX
       ? {}
       : { PARITY_API_REGEX: derivedApiRegex })
@@ -4252,6 +5827,12 @@ async function cmdE2eRun(flags = {}) {
     return { status: res.status ?? 1, output: out };
   };
 
+  const hasAuthForSide = (side) => {
+    const sideFile = path.join(targetDir, `.parity/auth-${side}.json`);
+    const sharedFile = path.join(targetDir, '.parity/auth.json');
+    return fs.existsSync(sideFile) || fs.existsSync(sharedFile);
+  };
+
   try {
     const legacyProjectDir = resolveProjectRootFromSourceDir(config.legacyRoot);
     if (['all', 'auth', 'record'].includes(mode)) {
@@ -4261,84 +5842,141 @@ async function cmdE2eRun(flags = {}) {
       await ensureServer('新分支服务', newUrl, CWD, flags['new-cmd']);
     }
 
-    const authFile = path.join(targetDir, '.parity/auth.json');
-    const authNeeded = Boolean(flags['auth-required']) || Boolean(authProfile.needsAuth);
+    let authNeeded = Boolean(flags['auth-required']) || Boolean(authProfile.needsAuth);
     if (mode === 'auth') {
-      runAuthCapture();
+      runAuthCapture('old', oldUrl);
       return;
     }
-    if (authNeeded && !fs.existsSync(authFile)) {
-      runAuthCapture();
-    }
 
-    let reauthed = false;
-    let combinedOutput = '';
-
-    const runPipeline = () => {
-      combinedOutput = '';
-      if (mode === 'all' || mode === 'record') {
-        console.log(`🎬 正在录制老分支基准 (PARITY_MODE=record, API=${derivedApiRegex})...`);
-        const rec = runPwMode('record');
-        combinedOutput += `[RECORD exit=${rec.status}]\n${rec.output}\n\n`;
-        if (rec.status !== 0) return { stage: 'RECORD_FAILED', ok: false, output: rec.output };
+    if (!authNeeded && (mode === 'all' || mode === 'record')) {
+      const probe = await probeRuntimeAuth(oldUrl, authProfile);
+      if (probe.requiresAuth) {
+        log(`🔐 运行时探测到鉴权要求 (${probe.reason})，自动启用登录态采集...`);
+        authNeeded = true;
+        authProfile.needsAuth = true;
+        writeJson(E2E_AUTH_PROFILE_PATH, authProfile);
+        writeJson(path.join(targetDir, '.parity/auth-profile.json'), authProfile);
       }
-      if (mode === 'all' || mode === 'verify') {
-        console.log(`🔍 正在校验新分支 (PARITY_MODE=verify, API=${derivedApiRegex})...`);
-        const ver = runPwMode('verify');
-        combinedOutput += `[VERIFY exit=${ver.status}]\n${ver.output}\n`;
-        if (ver.status !== 0) return { stage: 'FAILED', ok: false, output: ver.output };
+    }
+
+    if (authNeeded && (mode === 'all' || mode === 'record') && !hasAuthForSide('old')) {
+      runAuthCapture('old', oldUrl);
+    } else if (authNeeded && mode === 'verify' && !hasAuthForSide('new')) {
+      runAuthCapture('new', newUrl);
+    }
+
+    if (mode === 'all' || mode === 'record') {
+      log(`🎬 正在录制老分支基准 (PARITY_MODE=record, API=${derivedApiRegex})...`);
+      let rec = runPwMode('record');
+      combinedOutput += `[RECORD exit=${rec.status}]\n${rec.output}\n\n`;
+      if (rec.status !== 0 && /PARITY_AUTH_EXPIRED/.test(rec.output)) {
+        if (allowRealWrites) {
+          finalizeAndReport({
+            status: 'AUTH_FAILED',
+            exitCode: 5,
+            historyAction: 'E2E_AUTH_FAILED',
+            output: `${combinedOutput}\n拒绝在 allowRealWrites 模式下自动重登重录（防止重复写入）。`
+          });
+          return;
+        }
+        reauthed = true;
+        log('🔄 录制阶段检测到登录态失效（PARITY_AUTH_EXPIRED），重新采集 old 端认证态并重试 record 1 次...');
+        runAuthCapture('old', oldUrl);
+        rec = runPwMode('record');
+        combinedOutput += `[RECORD RETRY exit=${rec.status}]\n${rec.output}\n\n`;
+        if (rec.status !== 0 && /PARITY_AUTH_EXPIRED/.test(rec.output)) {
+          finalizeAndReport({
+            status: 'AUTH_FAILED',
+            exitCode: 5,
+            historyAction: 'E2E_AUTH_FAILED',
+            output: combinedOutput
+          });
+          return;
+        }
       }
-      return { stage: 'PASSED', ok: true, output: combinedOutput };
-    };
-
-    let outcome = runPipeline();
-    if (!outcome.ok && /PARITY_AUTH_EXPIRED/.test(outcome.output) && !reauthed) {
-      reauthed = true;
-      console.log('🔄 检测到登录态失效跳转（PARITY_AUTH_EXPIRED），正在自动重新采集认证态并重试 1 次...');
-      runAuthCapture();
-      outcome = runPipeline();
+      if (rec.status !== 0) {
+        finalizeAndReport({
+          status: 'RECORD_FAILED',
+          exitCode: 3,
+          historyAction: 'E2E_RECORD_FAILED',
+          output: combinedOutput
+        });
+        return;
+      }
+      if (mode === 'record') {
+        finalizeAndReport({
+          status: 'RECORDED',
+          exitCode: 0,
+          historyAction: 'E2E_RECORDED',
+          output: combinedOutput
+        });
+        return;
+      }
     }
 
-    writeE2eReport({
-      status: outcome.stage,
-      mode,
-      relTarget,
-      channel,
-      oldUrl,
-      newUrl,
-      derivedApiRegex,
-      authProfile,
-      output: combinedOutput
-    });
-    appendHistory(outcome.ok ? 'E2E_VERIFY_PASSED' : 'E2E_VERIFY_FAILED', {
-      mode,
-      status: outcome.stage,
-      dir: relTarget,
-      channel,
-      authMechanisms: authProfile.mechanisms,
-      reauthed
-    });
+    let manifestWarning = null;
+    if (mode === 'all' || mode === 'verify') {
+      const gate = validateGoldenManifest(targetDir, currentLegacyHead, allowStaleGolden);
+      if (!gate.ok) {
+        combinedOutput += `[GOLDEN_GATE_FAILED] ${gate.error}\n`;
+        finalizeAndReport({
+          status: 'RECORD_FAILED',
+          exitCode: 3,
+          historyAction: 'E2E_RECORD_FAILED',
+          output: combinedOutput
+        });
+        return;
+      }
+      manifestWarning = gate.warning;
 
-    const summaryPayload = {
-      status: outcome.stage,
-      mode,
-      dir: relTarget,
-      channel,
-      oldUrl,
-      newUrl,
-      apiRegex: derivedApiRegex,
-      authMechanisms: authProfile.mechanisms,
-      reauthed,
-      reportPath: '.parity/e2e-report.md'
-    };
-    if (flags.json) {
-      console.log(JSON.stringify(summaryPayload, null, 2));
-    } else if (outcome.ok) {
-      console.log(`✅ 双端 Playwright 黑盒对拍通过！报告: .parity/e2e-report.md`);
-    } else {
-      console.error(`❌ 双端 Playwright 黑盒对拍失败 (${outcome.stage})，详见 .parity/e2e-report.md`);
+      log(`🔍 正在校验新分支 (PARITY_MODE=verify, API=${derivedApiRegex})...`);
+      let ver = runPwMode('verify');
+      combinedOutput += `[VERIFY exit=${ver.status}]\n${ver.output}\n`;
+      if (ver.status !== 0 && /PARITY_AUTH_EXPIRED/.test(ver.output)) {
+        reauthed = true;
+        log('🔄 校验阶段检测到登录态失效（PARITY_AUTH_EXPIRED），重新采集 new 端认证态并仅重试 verify（不会重跑 record）...');
+        runAuthCapture('new', newUrl);
+        ver = runPwMode('verify');
+        combinedOutput += `\n[VERIFY RETRY exit=${ver.status}]\n${ver.output}\n`;
+        if (ver.status !== 0 && /PARITY_AUTH_EXPIRED/.test(ver.output)) {
+          finalizeAndReport({
+            status: 'AUTH_FAILED',
+            exitCode: 5,
+            historyAction: 'E2E_AUTH_FAILED',
+            output: combinedOutput
+          });
+          return;
+        }
+      }
+      if (ver.status !== 0) {
+        finalizeAndReport({
+          status: 'VERIFY_FAILED',
+          exitCode: 2,
+          historyAction: 'E2E_VERIFY_FAILED',
+          output: combinedOutput,
+          warning: manifestWarning
+        });
+        return;
+      }
+      finalizeAndReport({
+        status: 'PASSED',
+        exitCode: 0,
+        historyAction: 'E2E_VERIFY_PASSED',
+        output: combinedOutput,
+        warning: manifestWarning
+      });
     }
-    if (!outcome.ok) process.exitCode = 2;
+  } catch (err) {
+    const status = err?.e2eStatus || (err?.exitCode === 5 ? 'AUTH_FAILED' : err?.exitCode === 4 ? 'SERVER_FAILED' : 'FAILED');
+    const exitCode = err?.exitCode || 1;
+    const historyAction = err?.historyAction || (exitCode === 5 ? 'E2E_AUTH_FAILED' : null);
+    const errText = `${combinedOutput}${combinedOutput ? '\n' : ''}[${err?.code || status}] ${err?.message || err}`;
+    finalizeAndReport({
+      status,
+      exitCode,
+      historyAction,
+      output: errText
+    });
   } finally {
     for (const srv of spawnedServers.reverse()) {
       await srv.kill();
@@ -4356,86 +5994,98 @@ function cmdReport() {
 // Main Dispatch
 // ============================================================================
 
-const { cmd, arg1, flags } = parseCliArgs(process.argv.slice(2));
+try {
+  const { cmd, arg1, flags, passthrough } = parseCliArgs(process.argv.slice(2));
 
-switch (cmd) {
-  case 'init':
-    cmdInit(flags);
-    break;
-  case 'adopt':
-    cmdAdopt(flags);
-    break;
-  case 'verify-map':
-    cmdVerifyMap(flags);
-    break;
-  case 'status':
-    cmdStatus();
-    break;
-  case 'next':
-    cmdNext(flags);
-    break;
-  case 'audit':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdAudit(arg1);
-    break;
-  case 'diagnose':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdDiagnose(arg1, flags);
-    break;
-  case 'verify-diagnosis':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdVerifyDiagnosis(arg1);
-    break;
-  case 'start-fix':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdStartFix(arg1);
-    break;
-  case 'mark-fixed':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdMarkFixed(arg1, flags);
-    break;
-  case 'recheck':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdRecheck(arg1);
-    break;
-  case 'mark-verified':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdMarkVerified(arg1, flags);
-    break;
-  case 'reopen':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdReopen(arg1, flags);
-    break;
-  case 'quarantine':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdQuarantine(arg1, flags);
-    break;
-  case 'restore-patch':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdRestorePatch(arg1);
-    break;
-  case 'retry':
-    cmdRetry(arg1, flags);
-    break;
-  case 'unblock-plan':
-    cmdUnblockPlan(flags);
-    break;
-  case 'sync-legacy':
-    cmdSyncLegacy(flags);
-    break;
-  case 'preflight':
-    cmdPreflight(flags);
-    break;
-  case 'e2e-init':
-    cmdE2eInit(flags);
-    break;
-  case 'e2e-run':
-    await cmdE2eRun(flags);
-    break;
-  case 'report':
-    cmdReport();
-    break;
-  default:
-    console.log('用法: node .github/skills/migrate-core/scripts/parity.mjs <init|adopt|verify-map|status|next|audit|diagnose|verify-diagnosis|start-fix|mark-fixed|recheck|mark-verified|reopen|quarantine|restore-patch|retry|unblock-plan|sync-legacy|preflight|e2e-init|e2e-run|report>');
-    process.exit(cmd ? 1 : 0);
+  switch (cmd) {
+    case 'init':
+      cmdInit(flags);
+      break;
+    case 'adopt':
+      cmdAdopt(flags);
+      break;
+    case 'verify-map':
+      cmdVerifyMap(flags);
+      break;
+    case 'status':
+      cmdStatus(flags);
+      break;
+    case 'next':
+      cmdNext(flags);
+      break;
+    case 'dirty-check':
+      cmdDirtyCheck(flags);
+      break;
+    case 'audit':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdAudit(arg1);
+      break;
+    case 'diagnose':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdDiagnose(arg1, flags);
+      break;
+    case 'verify-diagnosis':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdVerifyDiagnosis(arg1);
+      break;
+    case 'run-tests':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdRunTests(arg1, flags, passthrough);
+      break;
+    case 'start-fix':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdStartFix(arg1);
+      break;
+    case 'mark-fixed':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdMarkFixed(arg1, flags);
+      break;
+    case 'recheck':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdRecheck(arg1);
+      break;
+    case 'mark-verified':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdMarkVerified(arg1, flags);
+      break;
+    case 'reopen':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdReopen(arg1, flags);
+      break;
+    case 'quarantine':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdQuarantine(arg1, flags);
+      break;
+    case 'restore-patch':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdRestorePatch(arg1, flags);
+      break;
+    case 'retry':
+      cmdRetry(arg1, flags);
+      break;
+    case 'unblock-plan':
+      cmdUnblockPlan(flags);
+      break;
+    case 'sync-legacy':
+      cmdSyncLegacy(flags);
+      break;
+    case 'preflight':
+      cmdPreflight(flags);
+      break;
+    case 'e2e-init':
+      cmdE2eInit(flags);
+      break;
+    case 'e2e-run':
+      await cmdE2eRun(flags);
+      break;
+    case 'report':
+      cmdReport();
+      break;
+    default:
+      console.log('用法: node .github/skills/migrate-core/scripts/parity.mjs <init|adopt|verify-map|status|next|dirty-check|audit|diagnose|verify-diagnosis|run-tests|start-fix|mark-fixed|recheck|mark-verified|reopen|quarantine|restore-patch|retry|unblock-plan|sync-legacy|preflight|e2e-init|e2e-run|report>');
+      process.exit(cmd ? 1 : 0);
+  }
+} catch (err) {
+  console.error(`❌ ${err?.message || err}`);
+  process.exit(err?.exitCode || 1);
 }

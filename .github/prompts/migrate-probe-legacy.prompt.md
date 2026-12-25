@@ -1,7 +1,7 @@
 ---
 name: migrate-probe-legacy
 agent: agent
-description: 只读探测待升级重构老项目（React/Vue/Open-WC），生成 import 依赖 DAG、Wave 0→4 波次、循环依赖与鉴权画像
+description: "[VS Code Copilot Agent 入口] 只读探测待升级重构老项目（React/Vue/Open-WC），生成 import 依赖 DAG、Wave 0→4 波次、循环依赖与鉴权画像"
 argument-hint: [老项目路径，默认 ../legacy-ref]
 ---
 

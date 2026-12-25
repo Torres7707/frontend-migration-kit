@@ -16,32 +16,38 @@
    node .github/skills/migrate-core/scripts/parity.mjs start-fix <模块名>
    ```
 4. 读取 `.parity/config.json`（获取 `unitTest`、`typecheckCmd`、`buildCmd`）、`.parity/<模块名>-diagnosis.md`（若含 `🔄 二轮交叉复审打回补修` 重点处理打回项）以及 `.parity/allowed-diffs.md`（若存在）。
+   - *(说明：`.parity/<模块名>-diagnosis.md` 中的 Markdown 复选框仅作人工阅读备注，真实流转状态与核销结果一律以 `.parity/state.json` 及 `parity.mjs` 子命令为准。)*
 
 ## 步骤 2：按老分支 1:1 修复业务代码（禁止质疑老分支）
 - 逐条修复所有 `🔴 MISSING`（及 `REOPEN` 打回项），1:1 还原老分支判断条件、执行顺序、默认值、接口 URL/query/body 字段和报错提示；
-- 逐条清理未在 `.parity/allowed-diffs.md` 豁免的所有 `🟠 EXTRA`；
+- 逐条清理未在 `.parity/allowed-diffs.md` 注册 `diffId` 豁免的所有 `🟠 EXTRA`；
 - **铁律**：老分支就是唯一基准。无论老代码看起来是否像历史 Bug，一律无条件按老分支还原，严禁保留新分支擅自添加的“优化/兜底”；
 - 严禁改动 `../legacy-ref/**`、`.github/skills/**` 或模块范围外的无关业务代码。
 
 ## 步骤 3：按新分支单测框架同步更新与补充单测
 - 按照 `.parity/config.json` 中的 `unitTest` 配置及新分支现有 `*.test.*` / `*.spec.*` 文件的目录、命名与 mock 约定编写/更新单测；
 - 严禁安装新的测试依赖，严禁照搬老分支过时的 Enzyme / React 14 测试写法；
-- 更新因清理 `🟠 EXTRA` 而受影响的既有单测断言，并为本次修复的 `🔴 MISSING` 与关键分支/接口入参/Zustand store 状态流转补充回归单测；
+- 更新因清理 `🟠 EXTRA` 而受影响的既有单测断言，并为本次修复的 `🔴 MISSING` 与关键分支/接口入参/状态流转补充回归单测；
 - 严禁使用 `skip`、删除有效断言或 mock 掉被测函数本身。
 
 ## 步骤 4：提交前硬门禁、「好坏剥离先落袋」与 `.patch` 备份挂起
 依次运行以下校验（以 `.parity/config.json` 中检测到的命令为准）：
-1. 类型检查：`npx tsc --noEmit`（退出码为 0）；
-2. **定向关联单测（严禁在单模块阶段跑不带过滤的全量测试）**：
+1. 类型检查：运行 `config.typecheckCmd`（如配置了 `npx tsc --noEmit`，退出码为 0）；
+2. **定向关联单测（严禁在单模块阶段跑不带过滤的全量测试，必须核验实际通过测试数 > 0）**：
+   优先调用：
+   ```bash
+   node .github/skills/migrate-core/scripts/parity.mjs run-tests <模块名>
+   ```
+   对应底层定向命令参考：
    - Open-WC：`npx web-test-runner <本模块对应测试文件...>`；
-   - Jest：`npx jest --findRelatedTests <本模块改动及新增文件...> --passWithNoTests`（以及本模块直接对应的 `*.test.*`）；
-   - Vitest：`npx vitest related --run <本模块改动及新增文件...> --passWithNoTests`（以及本模块直接对应的 `*.test.*`）；
-   - **防连坐铁律**：若报错来自与本模块完全无关的其他模块遗留红灯测试文件（未引用本模块改动文件），**严禁因此将本模块 `quarantine`**，仅在回报摘要中注明该无关失败文件名；
-3. 构建校验：运行 `npm run build`（若项目配置了 build 脚本）通过。
+   - Jest：`npx jest --findRelatedTests <本模块改动及新增文件...>`（以及本模块直接对应的 `*.test.*`）；
+   - Vitest：`npx vitest related --run <本模块改动及新增文件...>`（以及本模块直接对应的 `*.test.*`）；
+   - **防连坐铁律**：若报错来自与本模块完全无关的其他模块遗留红灯测试文件（未引用本模块改动文件），**严禁因此将本模块 `quarantine`**，仅在回报摘要中注明该无关失败文件名；若本模块尚无任何通过的测试，请先补齐有效单测再提交。
+3. 构建校验：运行 `config.buildCmd`（如 `npm run build`，若项目配置了 build 脚本）通过。
 
 ### 若部分条目卡住或连续 2 次未过门禁（严禁让已修好部分白费！）
 1. **好坏剥离、可过门禁项优先落袋**：
-   若本模块有 10 条差异，其中 9 条已修通、仅 1 条因物理阻塞或复杂类型冲突卡住门禁：先暂存/剥离卡住的那 1 条改动，**把能通过上述全部 3 项硬门禁的 9 条连同对应单测先执行显式 `git add` 与 `git commit` 落袋保存**，并在 `.parity/<模块名>-diagnosis.md` 中把这 9 条标为 `FIXED`！
+   若本模块有 10 条差异，其中 9 条已修通、仅 1 条因物理阻塞或复杂类型冲突卡住门禁：先暂存/剥离卡住的那 1 条改动，**把能通过上述全部 3 项硬门禁的 9 条连同对应单测先执行显式 `git add` 与 `git commit` 落袋保存**，并在 `.parity/<模块名>-diagnosis.md` 的人工备注中记录已处理条目（复选框仅为人类阅读提示）。
 2. **卡住部分自动打 `.patch` 备份并挂起（首轮进 `RETRY_LATER`，二刷仍败才进 `BLOCKED`）**：
    保留（或重新写上）卡住的那部分未提交改动，运行：
    ```bash
@@ -61,13 +67,13 @@
    ```bash
    git commit -m '<遵循 recentCommitSubjects 的标题，默认 fix(parity/<模块名>): align legacy behavior and sync unit tests>' -m 'Resolved items from .parity/<模块名>-diagnosis.md'
    ```
-   - 若因外部 `commit-msg` hook / Entra / SSO / `403` 鉴权失效导致提交失败，立即保留当前改动运行：
+   - 若因外部 `commit-msg` hook / SSO / OIDC / IdP / `401` / `403` 鉴权失效导致提交失败，立即保留当前改动运行：
      ```bash
      node .github/skills/migrate-core/scripts/parity.mjs quarantine <模块名> --auth-blocked --reason 'AUTH_BLOCKED: commit-msg hook 鉴权失败: <报错>'
      ```
      （无损备份 `.patch` 保持 `RETRY_LATER`，绝不误标永久 `BLOCKED`），并立即返回 `STATUS: AUTH_BLOCKED` 通知总控熔断停机！
-3. 通知状态机登记修复完成：
+3. 通知状态机登记修复完成（随后交由独立裁判执行 `recheck` → `mark-verified`）：
    ```bash
    node .github/skills/migrate-core/scripts/parity.mjs mark-fixed <模块名>
    ```
-4. 向主控返回摘要（不超过 5 行），**首行注明 `STATUS: FIXED` / `STATUS: BLOCKED` / `STATUS: AUTH_BLOCKED`**，附 commit hash 与单测通过数。
+4. 向主控返回摘要（不超过 5 行），**首行注明 `STATUS: FIXED` / `STATUS: BLOCKED` / `STATUS: AUTH_BLOCKED`**，附 commit hash 与实际通过单测数。

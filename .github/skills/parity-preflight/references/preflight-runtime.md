@@ -10,28 +10,32 @@
 5. **`DIRECT_STATE_MUTATION_IN_HANDLER`（MEDIUM）**：禁止原地 `push/splice/sort`，改为不可变拷贝。
 
 ## B. Vue 2→3 规则
-1. **`VUE_DESTRUCTURE_STORE_OR_PROPS_REACTIVITY`（HIGH）**：改为 `storeToRefs()` / `toRefs()` 防止丢失响应性。
-2. **`VUE_WATCH_ASYNC_NO_CLEANUP`（HIGH）**：补 `onCleanup` / `onWatcherCleanup` 或 `AbortController`。
+1. **`VUE_DESTRUCTURE_STORE_OR_PROPS_REACTIVITY`（HIGH）**：改为 `storeToRefs()` / `toRefs()` 防止丢失响应性（仅直接解构且只作调用的 Pinia action 安全）。
+2. **`VUE_WATCH_ASYNC_NO_CLEANUP`（HIGH）**：补 `onCleanup` / `onWatcherCleanup` / `AbortController` 或取消标记。
 3. **`VUE_REACTIVE_REASSIGN`（MEDIUM）**：改用 `ref()` 或 `Object.assign()`，禁止对 `reactive()` 整对象重赋值。
 4. **`VUE2_DEPRECATED_LIFECYCLE_OR_VMODEL`（MEDIUM）**：将 `beforeDestroy`/`destroyed`/`$listeners`/`$children`/`.sync` 迁移至 Vue 3 API。
 
 ## C. Open Web Components / Lit 规则
-1. **`OPENWC_UPDATED_UNCONDITIONAL_STATE_WRITE`（HIGH）**：在 `updated()` 写属性前包裹 `if (changedProperties.has('...'))`。
-2. **`OPENWC_LISTENER_NO_DISCONNECTED_CLEANUP`（HIGH）**：在 `disconnectedCallback()` 成对清理 `addEventListener`/`setInterval`/`subscribe`。
+1. **`OPENWC_UPDATED_UNCONDITIONAL_STATE_WRITE`（HIGH）**：在 `updated()` 写响应式属性前包裹 `if (changedProperties.has('...'))`。
+2. **`OPENWC_LISTENER_NO_DISCONNECTED_CLEANUP`（HIGH）**：在 `disconnectedCallback()` 按资源/事件名成对清理 `addEventListener`/`setInterval`/`subscribe`。
 3. **`OPENWC_MUTATE_REACTIVE_PROP_WITHOUT_UPDATE`（MEDIUM）**：返回新数组引用或显式调用 `this.requestUpdate()`。
-4. **`OPENWC_CUSTOMEVENT_NOT_COMPOSED`（MEDIUM）**：Shadow DOM 内 `CustomEvent` 补齐 `{ bubbles: true, composed: true }`。
+4. **`OPENWC_CUSTOMEVENT_NOT_COMPOSED`（MEDIUM）**：Shadow DOM 内 `CustomEvent` 补齐 `{ bubbles: true, composed: true }`（注意 `createRenderRoot() { return this.foo; }` 不是 Light DOM）。
 5. **`OPENWC_UNSCOPED_DOCUMENT_QUERY`（MEDIUM）**：改为 `this.renderRoot.querySelector(...)` / `@query(...)`。
 
+## 行为变更核查
+- 若修复可能改变模块外部可观察行为（如条件分支、事件 `bubbles`/`composed`/`detail`、请求时机、返回值或弹窗提示），**必须先核查 `.parity/allowed-diffs.md`（无合法 `diffId` 不得偏离老分支行为）**，并在提交后通知总控对该模块触发定向 **`node .github/skills/migrate-core/scripts/parity.mjs recheck <模块名>`**（由独立裁判会话复核）。
+
 ## 门禁与提交规范
-1. 跑 `npx tsc --noEmit`（如有 TS，退出码为 0）；
-2. **定向关联单测（严禁裸跑全库无关测试）**：
+1. 读取 `.parity/config.json`，运行 **`config.typecheckCmd`**（如有 TS，如 `npx tsc --noEmit`，退出码为 0）；
+2. **定向关联单测（严禁裸跑全库无关测试，严禁空跑参数，实际通过测试数必须 > 0）**：
+   优先调用 `node .github/skills/migrate-core/scripts/parity.mjs run-tests <模块名>`；对应底层命令：
    - Open-WC：`npx web-test-runner <改动相关测试文件...>`
-   - Jest：`npx jest --findRelatedTests <改动文件...> --passWithNoTests`
-   - Vitest：`npx vitest related --run <改动文件...> --passWithNoTests`
+   - Jest：`npx jest --findRelatedTests <改动文件...>`
+   - Vitest：`npx vitest related --run <改动文件...>`
    - **防连坐铁律**：与本次改动无关的历史红灯套件不阻断提交，仅在回报备注文件名即可；
-3. 若项目配置了 `buildCmd`，跑 `npm run build` 通过；
+3. 若项目配置了 `buildCmd`，跑 `config.buildCmd`（如 `npm run build`）通过；
 4. 若有实质改动：显式 `git add <源码与单测文件...>`（严禁 `git add .`），按传入的 `recentCommitSubjects` 仓库提交规范做本地 commit（严禁 `--no-verify`、严禁 `git push`）；
-   - 若外部 `commit-msg` hook / SSO / Entra 鉴权失败，保留说明并立即返回 `STATUS: AUTH_BLOCKED`；
+   - 若外部 `commit-msg` hook / SSO / OIDC / IdP 鉴权失败，保留说明并立即返回 `STATUS: AUTH_BLOCKED`；
    - 若核查后全部确认为误报/已安全处理，不做空提交，返回 `STATUS: CLEAN`。
 
 ## 返回格式（不超过 5 行）
@@ -39,4 +43,4 @@
 - `STATUS: FIXED`
 - `STATUS: CLEAN`
 - `STATUS: AUTH_BLOCKED`
-后续简述 commit hash（如有）、修复条数、定向单测结果与备注。
+后续简述 commit hash（如有）、修复条数、实际通过单测数、是否需触发定向 `parity.mjs recheck <模块名>` 与备注。

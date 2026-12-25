@@ -8,10 +8,12 @@
  *   probe-legacy [--dir ../legacy-ref] [--json]
  *   plan [--mode strict-parity|spec-guided] [--strategy auto|parallel-branch|in-place] [--json]
  *   bootstrap-done
- *   codemod <module> [--force]
+ *   bootstrap-fail --reason '<text>'
+ *   codemod <module> [--force] [--dry-run]
  *   wave-next [--json]
  *   start-migrate <module>
  *   mark-migrated <module> [--new-paths a,b]
+ *   block-module <module> --reason '<text>'
  *   status
  *   report
  */
@@ -28,7 +30,8 @@ import {
   appendJsonl,
   readJsonl,
   detectCommitConvention,
-  getDirtyWorkspaceFiles
+  getDirtyWorkspaceFiles,
+  tryGit
 } from './lib/fs-git.mjs';
 import { probeExemplar } from './lib/exemplar-prober.mjs';
 import { probeLegacy } from './lib/legacy-prober.mjs';
@@ -42,8 +45,14 @@ const STATE_PATH = path.join(MIGRATE_DIR, 'state.json');
 const HISTORY_PATH = path.join(MIGRATE_DIR, 'history.jsonl');
 const SUMMARY_PATH = path.join(MIGRATE_DIR, 'SUMMARY.md');
 
-const BOOLEAN_FLAGS = new Set(['json', 'force']);
-const VALUE_FLAGS = new Set(['dir', 'extra', 'mode', 'strategy', 'new-paths']);
+const BOOLEAN_FLAGS = new Set(['json', 'force', 'dry-run']);
+const VALUE_FLAGS = new Set(['dir', 'extra', 'mode', 'strategy', 'new-paths', 'reason']);
+
+function makeCliError(message, exitCode = 1) {
+  const err = new Error(message);
+  err.exitCode = exitCode;
+  return err;
+}
 
 function parseArgs(argv) {
   const positional = [];
@@ -53,10 +62,22 @@ function parseArgs(argv) {
     if (a.startsWith('--')) {
       const raw = a.slice(2);
       const eq = raw.indexOf('=');
-      if (eq !== -1) flags[raw.slice(0, eq)] = raw.slice(eq + 1);
-      else if (BOOLEAN_FLAGS.has(raw)) flags[raw] = true;
-      else if (VALUE_FLAGS.has(raw)) flags[raw] = i + 1 < argv.length ? argv[++i] : '';
-      else flags[raw] = true;
+      if (eq !== -1) {
+        const key = raw.slice(0, eq);
+        if (!BOOLEAN_FLAGS.has(key) && !VALUE_FLAGS.has(key)) {
+          throw makeCliError(`未知参数: --${key}`, 1);
+        }
+        flags[key] = raw.slice(eq + 1);
+      } else if (BOOLEAN_FLAGS.has(raw)) {
+        flags[raw] = true;
+      } else if (VALUE_FLAGS.has(raw)) {
+        if (i + 1 >= argv.length) {
+          throw makeCliError(`参数缺少值: --${raw}`, 1);
+        }
+        flags[raw] = argv[++i];
+      } else {
+        throw makeCliError(`未知参数: --${raw}`, 1);
+      }
     } else {
       positional.push(a);
     }
@@ -64,28 +85,58 @@ function parseArgs(argv) {
   return { cmd: positional[0], arg1: positional[1], flags };
 }
 
+function writeGitignoreIfAbsent(dir, lines) {
+  ensureDir(dir);
+  const target = path.join(dir, '.gitignore');
+  if (!fs.existsSync(target)) {
+    fs.writeFileSync(target, lines.join('\n') + '\n', 'utf8');
+  }
+}
+
 function syncParityBridge(blueprint, exemplar) {
   ensureDir(PARITY_DIR);
+  writeGitignoreIfAbsent(MIGRATE_DIR, ['tmp-*', 'dependency-dag.json']);
+  writeGitignoreIfAbsent(PARITY_DIR, [
+    '*-audit.md',
+    '*-diagnosis.md',
+    '*-recheck.md',
+    'tmp-*',
+    'snapshots/',
+    'diagnosis/',
+    'quarantine/',
+    'har/',
+    'golden/',
+    'auth.json',
+    'auth-session.json'
+  ]);
+
   const legacySrc = `${blueprint.legacyDir.replace(/\/$/, '')}/${blueprint.legacySourceRoot}`.replace(/\/\.$/, '');
   const parityConfigPath = path.join(PARITY_DIR, 'config.json');
   const existingCfg = readJson(parityConfigPath, {});
+  const legacyProfile = readJson(LEGACY_PATH, {});
+  const detectedHead =
+    legacyProfile.legacyHead ||
+    (blueprint.legacyDir ? tryGit(['rev-parse', 'HEAD'], path.resolve(CWD, blueprint.legacyDir)) : null);
+
   writeJson(parityConfigPath, {
     ...existingCfg,
-    legacyRoot: legacySrc,
-    newRoot: 'src',
-    unitTest: exemplar?.stack?.unitTest || existingCfg.unitTest || { framework: 'none', runCmd: null },
-    buildCmd: exemplar?.stack?.buildCmd || existingCfg.buildCmd || null,
-    typecheckCmd: exemplar?.stack?.typecheckCmd || existingCfg.typecheckCmd || null
+    legacyRoot: existingCfg.legacyRoot ?? legacySrc,
+    newRoot: existingCfg.newRoot ?? 'src',
+    unitTest: existingCfg.unitTest ?? exemplar?.stack?.unitTest ?? { framework: 'none', runCmd: null },
+    buildCmd: existingCfg.buildCmd ?? exemplar?.stack?.buildCmd ?? null,
+    typecheckCmd: existingCfg.typecheckCmd ?? exemplar?.stack?.typecheckCmd ?? null,
+    lastLegacyHead: existingCfg.lastLegacyHead ?? detectedHead ?? null
   });
 
   const rulesPath = path.join(PARITY_DIR, 'project-rules.json');
   if (!fs.existsSync(rulesPath)) {
     writeJson(rulesPath, {
-      adapted: true,
+      adapted: false,
       apiUrlRegex: '^(\\/api\\/|\\/v\\d+\\/|https?:\\/\\/)',
       httpCalleeRegex: '^(axios|fetch|request|http|service|\\$http)(\\.(get|post|put|delete|patch))?$|\\.(post|put|delete|patch)$',
       uiFeedbackCalleeRegex: '^(message|notification|toast|Modal)\\.(error|warn|warning|success|info|confirm)$|^(alert|confirm)$',
-      stripUrlPrefixes: []
+      stripUrlPrefixes: [],
+      authRoutePatterns: ['/login', '/signin', '/oauth', '/callback', '/auth/callback', '/sso']
     });
   }
 
@@ -95,15 +146,18 @@ function syncParityBridge(blueprint, exemplar) {
   for (const w of blueprint.waves || []) {
     const validNew = (w.newPaths || []).filter((p) => fs.existsSync(path.resolve(CWD, p)));
     if (!byName.has(w.name)) {
-      byName.set(w.name, {
-        name: w.name,
-        layer: w.layer,
-        summary: w.summary,
-        oldPaths: w.oldPaths,
-        newPaths: validNew.length > 0 ? validNew : w.newPaths
-      });
+      if (validNew.length > 0) {
+        byName.set(w.name, {
+          name: w.name,
+          layer: w.layer,
+          summary: w.summary,
+          oldPaths: w.oldPaths,
+          newPaths: [...new Set(validNew)]
+        });
+      }
     } else if (validNew.length > 0) {
-      byName.get(w.name).newPaths = validNew;
+      const prev = byName.get(w.name);
+      prev.newPaths = [...new Set([...(prev.newPaths || []), ...validNew])];
     }
   }
   writeJson(parityModsPath, {
@@ -154,10 +208,24 @@ function requireBlueprintModule(modName) {
   const blueprint = readJson(BLUEPRINT_PATH, { waves: [] });
   const mod = (blueprint.waves || []).find((w) => w.name === modName);
   if (!mod) {
-    console.error(`❌ 在 .migrate/migration-blueprint.json 中未找到模块: ${modName}`);
-    process.exit(1);
+    throw makeCliError(`在 .migrate/migration-blueprint.json 中未找到模块: ${modName}`, 1);
   }
   return { blueprint, mod };
+}
+
+function findUnmetDependencies(mod, state, parityState) {
+  const cycleSet = new Set(Array.isArray(mod.cycleGroup) ? mod.cycleGroup : []);
+  const unmet = [];
+  for (const dep of mod.dependsOn || []) {
+    const depParityStatus = parityState.modules?.[dep]?.status || null;
+    if (depParityStatus === 'VERIFIED') continue;
+    if (cycleSet.has(dep)) {
+      const depMigrateStatus = state.modules?.[dep]?.status || 'PENDING';
+      if (depMigrateStatus === 'MIGRATING' || depMigrateStatus === 'MIGRATED') continue;
+    }
+    unmet.push(dep);
+  }
+  return unmet;
 }
 
 function computeWaveNext() {
@@ -187,6 +255,15 @@ function computeWaveNext() {
     };
   }
 
+  if (state.bootstrapStatus === 'BLOCKED') {
+    return {
+      action: 'BOOTSTRAP_BLOCKED',
+      failCount: state.bootstrapFailCount || 0,
+      reason: state.bootstrapBlockReason || state.bootstrapLastFailReason || 'bootstrap failed repeatedly',
+      message: `底座搭建连续失败已熔断（${state.bootstrapFailCount || 0} 次）：${state.bootstrapBlockReason || state.bootstrapLastFailReason || '请排查后重新运行 bootstrap-done'}。`
+    };
+  }
+
   if (state.bootstrapStatus !== 'DONE') {
     return {
       action: 'RUN_BOOTSTRAP',
@@ -200,10 +277,11 @@ function computeWaveNext() {
   }
 
   const commitConvention = detectCommitConvention();
+  const blockedByDeps = [];
   for (const w of blueprint.waves || []) {
     const ms = state.modules?.[w.name]?.status || 'PENDING';
     const ps = parityState.modules?.[w.name]?.status || null;
-    if (ps === 'VERIFIED' || ps === 'BLOCKED') continue;
+    if (ms === 'BLOCKED' || ps === 'VERIFIED' || ps === 'BLOCKED' || ps === 'RETRY_LATER') continue;
     if (ms === 'MIGRATED' || ps === 'AUDITING' || ps === 'AUDITED' || ps === 'FIXING' || ps === 'FIXED' || ps === 'REOPENED') {
       return {
         action: 'RUN_PARITY_VERIFY',
@@ -215,12 +293,21 @@ function computeWaveNext() {
       };
     }
     if (ms === 'PENDING' || ms === 'MIGRATING') {
+      const unmetDeps = findUnmetDependencies(w, state, parityState);
+      if (unmetDeps.length > 0) {
+        blockedByDeps.push({ name: w.name, unmetDeps, inCycle: Boolean(w.inCycle) });
+        continue;
+      }
       return {
         action: 'RUN_MIGRATE_MODULE',
         wave: w.wave,
         layer: w.layer,
         module: w,
+        signals: w.signals || null,
         exemplarGoldenSnippets: exemplar.goldenSnippets || {},
+        exemplarExtraSnippets: exemplar.extraSnippets || [],
+        mode: blueprint.mode,
+        strategy: blueprint.strategy,
         adapterReferences: blueprint.adapterReferences || [],
         hasCommitMsgHook: commitConvention.hasCommitMsgHook,
         recentCommitSubjects: commitConvention.recentCommitSubjects,
@@ -228,6 +315,14 @@ function computeWaveNext() {
         message: `[Wave ${w.wave}] 按标杆样板与蓝图迁移模块 [${w.name}]（可 Codemod: ${w.codemodEligible ? '是' : '否'}），完成后立即接 parity 验收。`
       };
     }
+  }
+
+  if (blockedByDeps.length > 0) {
+    return {
+      action: 'DEPENDENCY_BLOCKED',
+      blockedModules: blockedByDeps,
+      message: `当前无可执行模块，${blockedByDeps.length} 个待迁移模块因前置依赖未 VERIFIED 而阻塞。`
+    };
   }
 
   generateMigrationSummary();
@@ -239,135 +334,188 @@ function computeWaveNext() {
   };
 }
 
-const { cmd, arg1, flags } = parseArgs(process.argv.slice(2));
+function main() {
+  const { cmd, arg1, flags } = parseArgs(process.argv.slice(2));
 
-switch (cmd) {
-  case 'probe-exemplar': {
-    if (!flags.dir) {
-      console.error('用法: migrate.mjs probe-exemplar --dir <标杆新项目路径> [--extra <补充范本路径>] [--json]');
-      process.exit(1);
-    }
-    const extraDirs = typeof flags.extra === 'string' ? flags.extra.split(',').map((s) => s.trim()).filter(Boolean) : [];
-    const profile = probeExemplar({ primaryDir: flags.dir, extraDirs });
-    if (flags.json) console.log(JSON.stringify(profile, null, 2));
-    else {
-      console.log(`✅ 标杆新项目探测完成 -> .migrate/exemplar-profile.json & .migrate/exemplar-playbook.md`);
-      console.log(`   技术栈: ${profile.stack.framework} | 构建: ${profile.stack.bundler} | 单测: ${profile.stack.unitTest.framework} | 标签前缀: ${profile.stack.customElementTagPrefix || '无'}`);
-    }
-    break;
-  }
-  case 'probe-legacy': {
-    const { profile } = probeLegacy({ legacyDir: flags.dir || '../legacy-ref' });
-    if (flags.json) console.log(JSON.stringify(profile, null, 2));
-    else {
-      console.log(`✅ 老项目探测与依赖 DAG 生成完成 -> .migrate/legacy-profile.json & .migrate/legacy-summary.md`);
-      console.log(`   技术栈: ${profile.stack.framework} | 文件: ${profile.summary.totalFiles} | 模块: ${profile.summary.totalModules} | 循环依赖: ${profile.summary.cyclesCount}`);
-    }
-    break;
-  }
-  case 'plan': {
-    const blueprint = generateBlueprint({ mode: flags.mode || 'strict-parity', strategy: flags.strategy || 'auto' });
-    if (flags.json) console.log(JSON.stringify(blueprint, null, 2));
-    else {
-      console.log(`✅ 双源迁移蓝图已生成 -> .migrate/migration-blueprint.md`);
-      console.log(`   路线: ${blueprint.route} | 策略: ${blueprint.strategy} | 波次模块: ${blueprint.waves.length} | 风险老包: ${blueprint.riskyLegacyPackages.length}`);
-    }
-    break;
-  }
-  case 'bootstrap-done': {
-    const blueprint = readJson(BLUEPRINT_PATH, null);
-    const exemplar = readJson(EXEMPLAR_PATH, null);
-    if (!blueprint) {
-      console.error('❌ 未找到 .migrate/migration-blueprint.json。');
-      process.exit(1);
-    }
-    const dirty = getDirtyWorkspaceFiles();
-    if (dirty.length > 0) {
-      console.error(`❌ 底座仍有未提交文件，请先提交全绿底座后再调用 bootstrap-done:`);
-      for (const d of dirty) console.error(`   - ${d.status} ${d.path}`);
-      process.exit(2);
-    }
-    const state = readJson(STATE_PATH, { modules: {} });
-    state.bootstrapStatus = 'DONE';
-    state.bootstrapCompletedAt = new Date().toISOString();
-    writeJson(STATE_PATH, state);
-    syncParityBridge(blueprint, exemplar);
-    appendJsonl(HISTORY_PATH, 'BOOTSTRAP_DONE', { route: blueprint.route, strategy: blueprint.strategy });
-    console.log('✅ 新底座已登记 DONE，并已自动桥接生成 .parity/config.json 与 .parity/modules.json！');
-    break;
-  }
-  case 'codemod': {
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    const { blueprint, mod } = requireBlueprintModule(arg1);
-    const legacySrc = `${blueprint.legacyDir.replace(/\/$/, '')}/${blueprint.legacySourceRoot}`;
-    const res = runModuleCodemod(mod, { legacyRoot: legacySrc, force: Boolean(flags.force) });
-    appendJsonl(HISTORY_PATH, 'CODEMOD_RUN', { module: arg1, migrated: res.migratedFiles.length, skipped: res.skippedFiles.length, requiresAi: res.requiresAiFiles.length });
-    console.log(`✅ [${arg1}] Codemod 预处理完成: 自动搬运 ${res.migratedFiles.length} 个纯逻辑文件 | 跳过已存在 ${res.skippedFiles.length} 个 | 需 AI 语义迁移 ${res.requiresAiFiles.length} 个`);
-    if (res.migratedFiles.length) console.log(JSON.stringify(res.migratedFiles, null, 2));
-    break;
-  }
-  case 'wave-next': {
-    const next = computeWaveNext();
-    if (flags.json) console.log(JSON.stringify(next, null, 2));
-    else {
-      console.log(`▶️ 下一步迁移指令: ${next.action}`);
-      console.log(`   说明: ${next.message}`);
-      if (next.module) console.log(`   模块: ${next.module.name} (Wave ${next.module.wave})`);
-    }
-    break;
-  }
-  case 'start-migrate': {
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    const { mod } = requireBlueprintModule(arg1);
-    const state = readJson(STATE_PATH, { modules: {} });
-    state.modules[arg1] = { ...(state.modules[arg1] || {}), status: 'MIGRATING', wave: mod.wave, layer: mod.layer, startedAt: new Date().toISOString() };
-    writeJson(STATE_PATH, state);
-    console.log(`🚧 [${arg1}] 已标记为 MIGRATING (Wave ${mod.wave})`);
-    break;
-  }
-  case 'mark-migrated': {
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    const { blueprint, mod } = requireBlueprintModule(arg1);
-    const dirty = getDirtyWorkspaceFiles();
-    if (dirty.length > 0) {
-      console.error('❌ 工作区仍有未提交改动，请先过门禁并原子 commit 后再调用 mark-migrated:');
-      for (const d of dirty) console.error(`   - ${d.status} ${d.path}`);
-      process.exit(2);
-    }
-    if (typeof flags['new-paths'] === 'string' && flags['new-paths'].trim()) {
-      mod.newPaths = flags['new-paths'].split(',').map((s) => s.trim()).filter(Boolean);
-      writeJson(BLUEPRINT_PATH, blueprint);
-    }
-    const state = readJson(STATE_PATH, { modules: {} });
-    state.modules[arg1] = { ...(state.modules[arg1] || {}), status: 'MIGRATED', migratedAt: new Date().toISOString() };
-    writeJson(STATE_PATH, state);
-    const exemplar = readJson(EXEMPLAR_PATH, {});
-    syncParityBridge(blueprint, exemplar);
-    appendJsonl(HISTORY_PATH, 'MODULE_MIGRATED', { module: arg1, wave: mod.wave, newPaths: mod.newPaths });
-    console.log(`✅ [${arg1}] 已标记为 MIGRATED，并已同步至 .parity/modules.json，下一步进入 parity 校验！`);
-    break;
-  }
-  case 'status': {
-    const bp = readJson(BLUEPRINT_PATH, { waves: [] });
-    const st = readJson(STATE_PATH, { bootstrapStatus: 'PENDING', modules: {} });
-    console.log(`📊 迁移波次看板 | 路线: ${bp.route || '-'} | 底座: ${st.bootstrapStatus}`);
-    for (const w of [0, 1, 2, 3, 4]) {
-      const mods = (bp.waves || []).filter((m) => m.wave === w);
-      const counts = {};
-      for (const m of mods) {
-        const s = st.modules?.[m.name]?.status || 'PENDING';
-        counts[s] = (counts[s] || 0) + 1;
+  switch (cmd) {
+    case 'probe-exemplar': {
+      if (!flags.dir) {
+        throw makeCliError('用法: migrate.mjs probe-exemplar --dir <标杆新项目路径> [--extra <补充范本路径>] [--json]', 1);
       }
-      console.log(`- Wave ${w}（${mods.length} 模块）: ${Object.entries(counts).map(([k, v]) => `${k}:${v}`).join(' | ') || '无'}`);
+      const extraDirs = typeof flags.extra === 'string' ? flags.extra.split(',').map((s) => s.trim()).filter(Boolean) : [];
+      const profile = probeExemplar({ primaryDir: flags.dir, extraDirs });
+      if (flags.json) console.log(JSON.stringify(profile, null, 2));
+      else {
+        console.log(`✅ 标杆新项目探测完成 -> .migrate/exemplar-profile.json & .migrate/exemplar-playbook.md`);
+        console.log(`   技术栈: ${profile.stack.framework} | 构建: ${profile.stack.bundler} | 单测: ${profile.stack.unitTest.framework} | 标签前缀: ${profile.stack.customElementTagPrefix || '无'}`);
+      }
+      break;
     }
-    break;
+    case 'probe-legacy': {
+      const { profile } = probeLegacy({ legacyDir: flags.dir || '../legacy-ref' });
+      if (flags.json) console.log(JSON.stringify(profile, null, 2));
+      else {
+        console.log(`✅ 老项目探测与依赖 DAG 生成完成 -> .migrate/legacy-profile.json & .migrate/legacy-summary.md`);
+        console.log(`   技术栈: ${profile.stack.framework} | 文件: ${profile.summary.totalFiles} | 模块: ${profile.summary.totalModules} | 循环依赖: ${profile.summary.cyclesCount}`);
+      }
+      break;
+    }
+    case 'plan': {
+      const blueprint = generateBlueprint({ mode: flags.mode || 'strict-parity', strategy: flags.strategy || 'auto' });
+      if (flags.json) console.log(JSON.stringify(blueprint, null, 2));
+      else {
+        console.log(`✅ 双源迁移蓝图已生成 -> .migrate/migration-blueprint.md`);
+        console.log(`   路线: ${blueprint.route} | 策略: ${blueprint.strategy} | 波次模块: ${blueprint.waves.length} | 风险老包: ${blueprint.riskyLegacyPackages.length}`);
+      }
+      break;
+    }
+    case 'bootstrap-done': {
+      const blueprint = readJson(BLUEPRINT_PATH, null);
+      const exemplar = readJson(EXEMPLAR_PATH, null);
+      if (!blueprint) {
+        throw makeCliError('未找到 .migrate/migration-blueprint.json。', 1);
+      }
+      const dirty = getDirtyWorkspaceFiles();
+      if (dirty.length > 0) {
+        console.error(`❌ 底座仍有未提交文件，请先提交全绿底座后再调用 bootstrap-done:`);
+        for (const d of dirty) console.error(`   - ${d.status} ${d.path}`);
+        process.exit(2);
+      }
+      const state = readJson(STATE_PATH, { modules: {} });
+      state.bootstrapStatus = 'DONE';
+      state.bootstrapCompletedAt = new Date().toISOString();
+      delete state.bootstrapBlockReason;
+      writeJson(STATE_PATH, state);
+      syncParityBridge(blueprint, exemplar);
+      appendJsonl(HISTORY_PATH, 'BOOTSTRAP_DONE', { route: blueprint.route, strategy: blueprint.strategy });
+      console.log('✅ 新底座已登记 DONE，并已自动桥接生成 .parity/config.json 与 .parity/modules.json！');
+      break;
+    }
+    case 'bootstrap-fail': {
+      const reason = typeof flags.reason === 'string' && flags.reason.trim() ? flags.reason.trim() : 'bootstrap failed';
+      const state = readJson(STATE_PATH, { bootstrapStatus: 'PENDING', modules: {} });
+      const failCount = (Number(state.bootstrapFailCount) || 0) + 1;
+      const now = new Date().toISOString();
+      state.bootstrapFailCount = failCount;
+      state.bootstrapLastFailReason = reason;
+      state.bootstrapLastFailedAt = now;
+      if (failCount >= 2) {
+        state.bootstrapStatus = 'BLOCKED';
+        state.bootstrapBlockReason = reason;
+      }
+      writeJson(STATE_PATH, state);
+      appendJsonl(HISTORY_PATH, 'BOOTSTRAP_FAILED', { failCount, status: state.bootstrapStatus, reason });
+      console.log(`⚠️ 底座失败已记录 (${failCount}/2) | 状态: ${state.bootstrapStatus} | 原因: ${reason}`);
+      break;
+    }
+    case 'block-module': {
+      if (!arg1) throw makeCliError('缺少 <module>', 1);
+      requireBlueprintModule(arg1);
+      const reason = typeof flags.reason === 'string' && flags.reason.trim() ? flags.reason.trim() : 'blocked manually';
+      const blockedAt = new Date().toISOString();
+      const state = readJson(STATE_PATH, { modules: {} });
+      state.modules[arg1] = {
+        ...(state.modules[arg1] || {}),
+        status: 'BLOCKED',
+        blockReason: reason,
+        blockedAt
+      };
+      writeJson(STATE_PATH, state);
+      appendJsonl(HISTORY_PATH, 'MODULE_BLOCKED', { module: arg1, reason });
+      console.log(`⛔ [${arg1}] 已标记为 BLOCKED | 原因: ${reason}`);
+      break;
+    }
+    case 'codemod': {
+      if (!arg1) throw makeCliError('缺少 <module>', 1);
+      const { blueprint, mod } = requireBlueprintModule(arg1);
+      const legacySrc = `${blueprint.legacyDir.replace(/\/$/, '')}/${blueprint.legacySourceRoot}`;
+      const res = runModuleCodemod(mod, {
+        legacyRoot: legacySrc,
+        force: Boolean(flags.force),
+        cwd: CWD,
+        dryRun: Boolean(flags['dry-run'])
+      });
+      appendJsonl(HISTORY_PATH, 'CODEMOD_RUN', { module: arg1, migrated: res.migratedFiles.length, skipped: res.skippedFiles.length, requiresAi: res.requiresAiFiles.length });
+      console.log(`✅ [${arg1}] Codemod 预处理完成: 自动搬运 ${res.migratedFiles.length} 个纯逻辑文件 | 跳过已存在 ${res.skippedFiles.length} 个 | 需 AI 语义迁移 ${res.requiresAiFiles.length} 个`);
+      if (res.migratedFiles.length) console.log(JSON.stringify(res.migratedFiles, null, 2));
+      break;
+    }
+    case 'wave-next': {
+      const next = computeWaveNext();
+      if (flags.json) console.log(JSON.stringify(next, null, 2));
+      else {
+        console.log(`▶️ 下一步迁移指令: ${next.action}`);
+        console.log(`   说明: ${next.message}`);
+        if (next.module) console.log(`   模块: ${next.module.name} (Wave ${next.module.wave})`);
+      }
+      break;
+    }
+    case 'start-migrate': {
+      if (!arg1) throw makeCliError('缺少 <module>', 1);
+      const { mod } = requireBlueprintModule(arg1);
+      const state = readJson(STATE_PATH, { modules: {} });
+      const parityState = readJson(path.join(PARITY_DIR, 'state.json'), { modules: {} });
+      const unmetDeps = findUnmetDependencies(mod, state, parityState);
+      if (unmetDeps.length > 0) {
+        console.error(`❌ DEPENDENCY_BLOCKED: 模块 [${arg1}] 的前置依赖尚未 VERIFIED: ${unmetDeps.join(', ')}`);
+        process.exit(2);
+      }
+      state.modules[arg1] = { ...(state.modules[arg1] || {}), status: 'MIGRATING', wave: mod.wave, layer: mod.layer, startedAt: new Date().toISOString() };
+      writeJson(STATE_PATH, state);
+      console.log(`🚧 [${arg1}] 已标记为 MIGRATING (Wave ${mod.wave})`);
+      break;
+    }
+    case 'mark-migrated': {
+      if (!arg1) throw makeCliError('缺少 <module>', 1);
+      const { blueprint, mod } = requireBlueprintModule(arg1);
+      const dirty = getDirtyWorkspaceFiles();
+      if (dirty.length > 0) {
+        console.error('❌ 工作区仍有未提交改动，请先过门禁并原子 commit 后再调用 mark-migrated:');
+        for (const d of dirty) console.error(`   - ${d.status} ${d.path}`);
+        process.exit(2);
+      }
+      if (typeof flags['new-paths'] === 'string' && flags['new-paths'].trim()) {
+        mod.newPaths = flags['new-paths'].split(',').map((s) => s.trim()).filter(Boolean);
+        writeJson(BLUEPRINT_PATH, blueprint);
+      }
+      const state = readJson(STATE_PATH, { modules: {} });
+      state.modules[arg1] = { ...(state.modules[arg1] || {}), status: 'MIGRATED', migratedAt: new Date().toISOString() };
+      writeJson(STATE_PATH, state);
+      const exemplar = readJson(EXEMPLAR_PATH, {});
+      syncParityBridge(blueprint, exemplar);
+      appendJsonl(HISTORY_PATH, 'MODULE_MIGRATED', { module: arg1, wave: mod.wave, newPaths: mod.newPaths });
+      console.log(`✅ [${arg1}] 已标记为 MIGRATED，并已同步至 .parity/modules.json，下一步进入 parity 校验！`);
+      break;
+    }
+    case 'status': {
+      const bp = readJson(BLUEPRINT_PATH, { waves: [] });
+      const st = readJson(STATE_PATH, { bootstrapStatus: 'PENDING', modules: {} });
+      console.log(`📊 迁移波次看板 | 路线: ${bp.route || '-'} | 底座: ${st.bootstrapStatus}`);
+      for (const w of [0, 1, 2, 3, 4]) {
+        const mods = (bp.waves || []).filter((m) => m.wave === w);
+        const counts = {};
+        for (const m of mods) {
+          const s = st.modules?.[m.name]?.status || 'PENDING';
+          counts[s] = (counts[s] || 0) + 1;
+        }
+        console.log(`- Wave ${w}（${mods.length} 模块）: ${Object.entries(counts).map(([k, v]) => `${k}:${v}`).join(' | ') || '无'}`);
+      }
+      break;
+    }
+    case 'report': {
+      const out = generateMigrationSummary();
+      console.log(`✅ 迁移总览报告已生成: ${out}`);
+      break;
+    }
+    default:
+      console.log('用法: node .github/skills/migrate-core/scripts/migrate.mjs <probe-exemplar|probe-legacy|plan|bootstrap-done|bootstrap-fail|block-module|codemod|wave-next|start-migrate|mark-migrated|status|report>');
+      process.exit(cmd ? 1 : 0);
   }
-  case 'report': {
-    const out = generateMigrationSummary();
-    console.log(`✅ 迁移总览报告已生成: ${out}`);
-    break;
-  }
-  default:
-    console.log('用法: node .github/skills/migrate-core/scripts/migrate.mjs <probe-exemplar|probe-legacy|plan|bootstrap-done|codemod|wave-next|start-migrate|mark-migrated|status|report>');
-    process.exit(cmd ? 1 : 0);
+}
+
+try {
+  main();
+} catch (err) {
+  console.error(`❌ ${err.message}`);
+  process.exit(err.exitCode || 1);
 }
