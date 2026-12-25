@@ -30,7 +30,7 @@ description: 前端双源驱动全生命周期升级重构套件总入口（Reac
 - 存储位置：默认 `<homedir>/.frontend-migration-kit/neutrality-terms.json`（顶层 JSON 字符串数组），可用环境变量 `FMK_NEUTRALITY_HOME` 覆盖目录；旁挂 `neutrality-terms.state.json` 记录「曾经自动识别过的候选」。
 - 合并策略：只做并集——不重复、不覆盖手动添加的条目，也不会把手动删除的自动条目重新加回。
 - 识别全程对被探测项目**严格只读**：绝不读取 `.env*`，绝不读取任何 auth/token 行，绝不写入作者姓名或邮箱。
-- 防护层：①位置层（清单在仓库外）；②忽略规则层（`.git/info/exclude` 幂等追加清单规则；仓库内确实存在清单文件时再补根 `.gitignore`）；③提交拦截层（`bootstrap-done` / `mark-migrated` / `wave-next` 与 `parity.mjs quarantine` / `parity.mjs restore-patch` 命中即非零退出）；④显式守卫命令 `migrate.mjs guard-commit`；⑤自检层（`scripts/lint-repo.mjs` 拒绝被跟踪的清单文件）。
+- 防护层：①位置层（清单在仓库外）；②忽略规则层（`.git/info/exclude` 幂等追加清单规则；仓库内确实存在清单文件时再补根 `.gitignore`）；③提交拦截层（`bootstrap-done` / `mark-migrated` / `wave-next` 与 `parity.mjs quarantine` / `parity.mjs restore-patch` / `parity.mjs mark-fixed` / `parity.mjs dirty-check` / `parity.mjs next` 命中即非零退出）；④显式守卫命令 `migrate.mjs guard-commit`；⑤自检层（`scripts/lint-repo.mjs` 拒绝被跟踪的清单文件）。
 
 ## 技术栈适配器参考手册
 - React：`references/adapters-react.md`

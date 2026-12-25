@@ -9,11 +9,14 @@ import { buildNeutralityRules, loadExtraNeutralityTerms } from './helpers/neutra
 import {
   TERMS_FILE_BASENAMES,
   collectInternalNameCandidates,
+  findNeutralityTermsLeaks,
   forEachFileLine,
+  formatNeutralityHomeForDisplay,
   formatTermsPathForDisplay,
   isInsideOrEqual,
   isTermsFilePath,
-  normalizeRelPath
+  normalizeRelPath,
+  resolveRealPath
 } from '../.github/skills/migrate-core/scripts/lib/neutrality-terms.mjs';
 
 // 本地「内部名称清单」：探测时自动生成在仓库之外，且从机制上保证不会被提交。
@@ -1121,5 +1124,361 @@ test('basename 与路径比较统一规范化（大小写、斜杠、realpath）
     assert.equal(isInsideOrEqual(real, path.join(real, 'child')), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// T3: parity.mjs dirty-check / next / mark-fixed 清单守卫
+// ---------------------------------------------------------------------------
+
+test('parity.mjs dirty-check / next / mark-fixed 在暂存、工作区、已跟踪与 .parity/ 命中清单时均以退出码 2 拦截', () => {
+  const repo = initTempGitRepo({
+    'old/a.js': 'export const a = 1;\n',
+    'src/a.ts': 'export const a = 1;\n'
+  });
+  const home = makeHome();
+  try {
+    writeParityBase(
+      repo.dir,
+      [{ name: 'mod-a', layer: 1, summary: 'a', oldPaths: ['old/a.js'], newPaths: ['src/a.ts'] }],
+      { modules: { 'mod-a': { status: 'FIXING' } } }
+    );
+    gitIn(repo.dir, ['add', '-A']);
+    gitIn(repo.dir, ['commit', '-q', '--no-verify', '-m', 'chore: init parity']);
+
+    const statePath = path.join(repo.dir, '.parity/state.json');
+    const stateBefore = fs.readFileSync(statePath, 'utf8');
+    const env = probeEnv(home);
+    const cmds = [
+      ['dirty-check', ['dirty-check']],
+      ['dirty-check --json', ['dirty-check', '--json']],
+      ['next', ['next']],
+      ['next --json', ['next', '--json']],
+      ['next --dry-run', ['next', '--dry-run']],
+      ['next --dry-run --json', ['next', '--dry-run', '--json']],
+      ['mark-fixed mod-a', ['mark-fixed', 'mod-a']]
+    ];
+
+    const assertAllBlocked = (scenario) => {
+      for (const [label, args] of cmds) {
+        const res = runCli(PARITY, args, { cwd: repo.dir, env });
+        assert.equal(res.status, 2, `${scenario} / ${label} 应以退出码 2 拦截: stdout=${res.stdout} stderr=${res.stderr}`);
+        assert.match(res.stderr, /清单文件不得提交/, `${scenario} / ${label} stderr 应说明清单文件不得提交: ${res.stderr}`);
+      }
+      assert.equal(
+        fs.readFileSync(statePath, 'utf8'),
+        stateBefore,
+        `${scenario}：mark-fixed 被拦时 .parity/state.json 不得被改动`
+      );
+    };
+
+    // 1. 暂存（git add -f）
+    fs.writeFileSync(path.join(repo.dir, LOCAL_TERMS_FILE), JSON.stringify(['fictitiouscorp']) + '\n', 'utf8');
+    gitIn(repo.dir, ['add', '-f', LOCAL_TERMS_FILE]);
+    assertAllBlocked('staged');
+
+    // 2. 未忽略出现在工作区（取消暂存但保留文件）
+    gitIn(repo.dir, ['reset', 'HEAD', '--', LOCAL_TERMS_FILE]);
+    assertAllBlocked('worktree');
+
+    // 3. 已跟踪（提交进仓库且工作区干净）
+    gitIn(repo.dir, ['add', '-f', LOCAL_TERMS_FILE]);
+    gitIn(repo.dir, ['commit', '-q', '--no-verify', '-m', 'chore: leak terms']);
+    assert.equal(gitIn(repo.dir, ['status', '--porcelain', '-uall']).trim(), '', '已跟踪场景下工作区应干净');
+    assertAllBlocked('tracked');
+
+    // 清除已跟踪的 LOCAL_TERMS_FILE，再测已提交的 TERMS_FILE（clean worktree）对 dirty-check 的拦截
+    gitIn(repo.dir, ['rm', '-f', LOCAL_TERMS_FILE]);
+    gitIn(repo.dir, ['commit', '-q', '--no-verify', '-m', 'chore: remove local terms']);
+    fs.writeFileSync(path.join(repo.dir, TERMS_FILE), JSON.stringify(['fictitiouscorp']) + '\n', 'utf8');
+    gitIn(repo.dir, ['add', '-f', TERMS_FILE]);
+    gitIn(repo.dir, ['commit', '-q', '--no-verify', '-m', 'chore: leak machine terms']);
+    assert.equal(gitIn(repo.dir, ['status', '--porcelain', '-uall']).trim(), '', 'dirty-check 已提交清单场景工作区应干净');
+    for (const [label, args] of [['dirty-check', ['dirty-check']], ['dirty-check --json', ['dirty-check', '--json']]]) {
+      const res = runCli(PARITY, args, { cwd: repo.dir, env });
+      assert.equal(res.status, 2, `committed ${TERMS_FILE} / ${label} 应以退出码 2 拦截: stdout=${res.stdout} stderr=${res.stderr}`);
+      assert.match(res.stderr, /清单文件不得提交/);
+    }
+    gitIn(repo.dir, ['rm', '-f', TERMS_FILE]);
+    gitIn(repo.dir, ['commit', '-q', '--no-verify', '-m', 'chore: remove machine terms']);
+
+    // 4. 放在 .parity/ 里的未忽略清单文件（getDirtyWorkspaceFiles 默认跳过 .parity/）
+    const parityTerms = path.join(repo.dir, '.parity', TERMS_FILE);
+    fs.writeFileSync(parityTerms, JSON.stringify(['fictitiouscorp']) + '\n', 'utf8');
+    for (const [label, args] of [['dirty-check', ['dirty-check']], ['dirty-check --json', ['dirty-check', '--json']]]) {
+      const res = runCli(PARITY, args, { cwd: repo.dir, env });
+      assert.equal(res.status, 2, `.parity/ ${TERMS_FILE} / ${label} 应以退出码 2 拦截: stdout=${res.stdout} stderr=${res.stderr}`);
+      assert.match(res.stderr, /清单文件不得提交/);
+    }
+    fs.rmSync(parityTerms, { force: true });
+
+    // 5. 移除后三个子命令全部恢复正常执行
+    for (const [label, args] of [
+      ['dirty-check', ['dirty-check']],
+      ['dirty-check --json', ['dirty-check', '--json']],
+      ['next', ['next']],
+      ['next --dry-run --json', ['next', '--dry-run', '--json']],
+      ['mark-fixed mod-a', ['mark-fixed', 'mod-a']]
+    ]) {
+      const ok = runCli(PARITY, args, { cwd: repo.dir, env });
+      assert.equal(ok.status, 0, `移除清单后 ${label} 应恢复通过: stdout=${ok.stdout} stderr=${ok.stderr}`);
+    }
+    const stateAfter = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    assert.equal(stateAfter.modules['mod-a'].status, 'FIXED', 'mark-fixed 恢复正常后应将状态更新为 FIXED');
+  } finally {
+    repo.cleanup();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('parity.mjs dirty-check / next / mark-fixed 在非 git 目录或缺失 git 时均 fail-closed 返回退出码 3', () => {
+  const nonGit = fs.mkdtempSync(path.join(os.tmpdir(), 'fmk-parity-nongit-'));
+  const repo = initTempGitRepo({
+    'old/a.js': 'export const a = 1;\n',
+    'src/a.ts': 'export const a = 1;\n'
+  });
+  const home = makeHome();
+  const emptyBin = fs.mkdtempSync(path.join(os.tmpdir(), 'fmk-parity-emptybin-'));
+  try {
+    writeParityBase(
+      repo.dir,
+      [{ name: 'mod-a', layer: 1, summary: 'a', oldPaths: ['old/a.js'], newPaths: ['src/a.ts'] }],
+      { modules: { 'mod-a': { status: 'FIXING' } } }
+    );
+    gitIn(repo.dir, ['add', '-A']);
+    gitIn(repo.dir, ['commit', '-q', '--no-verify', '-m', 'chore: init parity']);
+
+    const cmds = [
+      ['dirty-check', ['dirty-check']],
+      ['dirty-check --json', ['dirty-check', '--json']],
+      ['next', ['next']],
+      ['next --dry-run --json', ['next', '--dry-run', '--json']],
+      ['mark-fixed mod-a', ['mark-fixed', 'mod-a']]
+    ];
+
+    for (const [label, args] of cmds) {
+      const nonGitRes = runCli(PARITY, args, { cwd: nonGit, env: probeEnv(home) });
+      assert.equal(nonGitRes.status, 3, `非 git 目录 / ${label} 应退出码 3: stdout=${nonGitRes.stdout} stderr=${nonGitRes.stderr}`);
+      assert.match(nonGitRes.stderr, /守卫按失败处理|无法确认清单文件状态/);
+
+      const noGitBinRes = runCli(PARITY, args, { cwd: repo.dir, env: { ...probeEnv(home), PATH: emptyBin } });
+      assert.equal(noGitBinRes.status, 3, `缺失 git / ${label} 应退出码 3: stdout=${noGitBinRes.stdout} stderr=${noGitBinRes.stderr}`);
+      assert.match(noGitBinRes.stderr, /守卫按失败处理|无法确认清单文件状态/);
+    }
+  } finally {
+    fs.rmSync(emptyBin, { recursive: true, force: true });
+    fs.rmSync(nonGit, { recursive: true, force: true });
+    repo.cleanup();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// T4: assertNeutralityHomeOutsideGitWorktrees 不再打印本机绝对路径
+// ---------------------------------------------------------------------------
+
+test('formatNeutralityHomeForDisplay：主目录下缩写为 ~/...，等于主目录返回 ~，主目录外返回 null', () => {
+  const homeDir = os.homedir();
+  assert.equal(
+    formatNeutralityHomeForDisplay(path.join(homeDir, '.frontend-migration-kit')),
+    '~/.frontend-migration-kit'
+  );
+  assert.equal(
+    formatNeutralityHomeForDisplay(path.join(homeDir, 'a', 'b')),
+    '~/a/b'
+  );
+  assert.equal(formatNeutralityHomeForDisplay(homeDir), '~');
+  const outside = path.join(path.sep, 'nonexistent-fmk-display-root', 'sub');
+  assert.equal(formatNeutralityHomeForDisplay(outside), null);
+  assert.equal(formatNeutralityHomeForDisplay(''), '');
+});
+
+test('FMK_NEUTRALITY_HOME 落在主目录外的 git 仓库内：报错不含任何本机绝对路径或用户目录前缀', () => {
+  const { repo } = withLegacyRepo();
+  const insideHome = path.join(repo.dir, 'nested-terms');
+  const altHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fmk-alt-home-'));
+  const personalPrefixes = [
+    ['', 'Users', ''].join('/'),
+    ['', 'home', ''].join('/'),
+    ['C:', 'Users', ''].join('\\')
+  ];
+  try {
+    const env = isInsideOrEqual(insideHome, os.homedir())
+      ? { ...probeEnv(insideHome), HOME: altHome, USERPROFILE: altHome }
+      : probeEnv(insideHome);
+    const res = runCli(MIGRATE, ['probe-legacy', '--dir', 'legacy-app'], {
+      cwd: repo.dir,
+      env
+    });
+    assert.equal(res.status, 2, '应以退出码 2 拒绝: ' + res.stdout + res.stderr);
+    assert.ok(res.stderr.includes('FMK_NEUTRALITY_HOME 指向的目录'), '应使用不泄露路径的占位描述: ' + res.stderr);
+    assert.ok(res.stderr.includes('清单目录不得位于任何 git 仓库工作树内'), '应说明清单目录不得位于任何 git 仓库工作树内: ' + res.stderr);
+    assert.ok(res.stderr.includes('移出'), '应提示移出 git 仓库工作树: ' + res.stderr);
+
+    for (const forbidden of [
+      insideHome,
+      resolveRealPath(insideHome),
+      repo.dir,
+      resolveRealPath(repo.dir),
+      os.homedir(),
+      ...personalPrefixes
+    ]) {
+      assert.ok(!res.stderr.includes(forbidden), `stderr 不得包含 ${forbidden}: ${res.stderr}`);
+    }
+    assert.equal(fs.existsSync(insideHome), false, '不得创建目录');
+    assert.equal(fs.existsSync(path.join(repo.dir, TERMS_FILE)), false, '不得写入清单文件');
+    assert.equal(fs.existsSync(path.join(repo.dir, STATE_FILE)), false, '不得写入 state 文件');
+  } finally {
+    fs.rmSync(altHome, { recursive: true, force: true });
+    repo.cleanup();
+  }
+});
+
+test('FMK_NEUTRALITY_HOME 落在主目录下 git 仓库内：报错缩写为 ~/... 且不含真实主目录绝对路径', () => {
+  const { repo } = withLegacyRepo();
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fmk-fake-home-'));
+  const repoInFakeHome = path.join(fakeHome, 'my-repo');
+  const targetHome = path.join(repoInFakeHome, 'nested-terms');
+  const personalPrefixes = [
+    ['', 'Users', ''].join('/'),
+    ['', 'home', ''].join('/'),
+    ['C:', 'Users', ''].join('\\')
+  ];
+  try {
+    fs.mkdirSync(repoInFakeHome, { recursive: true });
+    gitIn(repoInFakeHome, ['init', '-q']);
+    const res = runCli(MIGRATE, ['probe-legacy', '--dir', 'legacy-app'], {
+      cwd: repo.dir,
+      env: { ...probeEnv(targetHome), HOME: fakeHome, USERPROFILE: fakeHome }
+    });
+    assert.equal(res.status, 2, '应以退出码 2 拒绝: ' + res.stdout + res.stderr);
+    assert.ok(res.stderr.includes('~/my-repo/nested-terms'), 'stderr 应展示缩写路径 ~/my-repo/nested-terms: ' + res.stderr);
+    assert.ok(res.stderr.includes('清单目录不得位于任何 git 仓库工作树内'), '应说明清单目录不得位于任何 git 仓库工作树内: ' + res.stderr);
+
+    for (const forbidden of [
+      fakeHome,
+      resolveRealPath(fakeHome),
+      targetHome,
+      resolveRealPath(targetHome),
+      ...personalPrefixes
+    ]) {
+      assert.ok(!res.stderr.includes(forbidden), `stderr 不得包含 ${forbidden}: ${res.stderr}`);
+    }
+    assert.equal(fs.existsSync(targetHome), false, '不得创建目录');
+    assert.equal(fs.existsSync(path.join(repoInFakeHome, TERMS_FILE)), false, '不得写入清单文件');
+    assert.equal(fs.existsSync(path.join(repoInFakeHome, STATE_FILE)), false, '不得写入 state 文件');
+  } finally {
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+    repo.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// T5: findNeutralityTermsLeaks 按规范化路径去重
+// ---------------------------------------------------------------------------
+
+function countOccurrences(text, needle) {
+  return String(text || '').split(needle).length - 1;
+}
+
+function withTempHomeEnv(home, fn) {
+  const saved = process.env.FMK_NEUTRALITY_HOME;
+  process.env.FMK_NEUTRALITY_HOME = home;
+  try {
+    return fn();
+  } finally {
+    if (saved === undefined) delete process.env.FMK_NEUTRALITY_HOME;
+    else process.env.FMK_NEUTRALITY_HOME = saved;
+  }
+}
+
+test('findNeutralityTermsLeaks 对同一清单文件去重并合并 sources/where，guard-commit stderr 仅打印一次', () => {
+  // 用例 1：新建未跟踪清单文件并 git add -f
+  {
+    const repo = initTempGitRepo({ 'src/a.js': 'export const a = 1;\n' });
+    const home = makeHome();
+    try {
+      fs.writeFileSync(path.join(repo.dir, TERMS_FILE), JSON.stringify(['fictitiouscorp']) + '\n', 'utf8');
+      gitIn(repo.dir, ['add', '-f', TERMS_FILE]);
+
+      const leaks = withTempHomeEnv(home, () => findNeutralityTermsLeaks(repo.dir));
+      assert.equal(leaks.length, 1, `期望仅 1 条去重结果，实际: ${JSON.stringify(leaks)}`);
+      assert.equal(leaks[0].path, TERMS_FILE);
+      assert.deepEqual(leaks[0].sources, ['tracked', 'staged', 'worktree']);
+      assert.equal(leaks[0].where, 'tracked/staged/worktree');
+
+      const res = runCli(MIGRATE, ['guard-commit'], { cwd: repo.dir, env: probeEnv(home) });
+      assert.equal(res.status, 2, `期望退出码 2: stdout=${res.stdout} stderr=${res.stderr}`);
+      assert.equal(
+        countOccurrences(res.stderr, TERMS_FILE),
+        1,
+        `stderr 中 ${TERMS_FILE} 应恰好出现 1 次: ${res.stderr}`
+      );
+    } finally {
+      repo.cleanup();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  // 用例 2：已提交 + 修改后暂存 + 工作区继续修改（tracked/staged/worktree 同时命中）
+  {
+    const repo = initTempGitRepo({ 'src/a.js': 'export const a = 1;\n' });
+    const home = makeHome();
+    try {
+      const target = path.join(repo.dir, TERMS_FILE);
+      fs.writeFileSync(target, JSON.stringify(['v1']) + '\n', 'utf8');
+      gitIn(repo.dir, ['add', '-f', TERMS_FILE]);
+      gitIn(repo.dir, ['commit', '-q', '--no-verify', '-m', 'chore: commit terms']);
+
+      fs.writeFileSync(target, JSON.stringify(['v2']) + '\n', 'utf8');
+      gitIn(repo.dir, ['add', '-f', TERMS_FILE]);
+      fs.writeFileSync(target, JSON.stringify(['v3']) + '\n', 'utf8');
+
+      const leaks = withTempHomeEnv(home, () => findNeutralityTermsLeaks(repo.dir));
+      assert.equal(leaks.length, 1, `期望仅 1 条去重结果，实际: ${JSON.stringify(leaks)}`);
+      assert.deepEqual(leaks[0].sources, ['tracked', 'staged', 'worktree']);
+      assert.equal(leaks[0].where, 'tracked/staged/worktree');
+
+      const res = runCli(MIGRATE, ['guard-commit'], { cwd: repo.dir, env: probeEnv(home) });
+      assert.equal(res.status, 2, `期望退出码 2: stdout=${res.stdout} stderr=${res.stderr}`);
+      assert.equal(
+        countOccurrences(res.stderr, TERMS_FILE),
+        1,
+        `stderr 中 ${TERMS_FILE} 应恰好出现 1 次: ${res.stderr}`
+      );
+    } finally {
+      repo.cleanup();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  // 用例 3：两个不同清单文件同时泄露（.neutrality-terms.local.json 暂存 + neutrality-terms.json 工作区未跟踪）
+  {
+    const repo = initTempGitRepo({ 'src/a.js': 'export const a = 1;\n' });
+    const home = makeHome();
+    try {
+      fs.writeFileSync(path.join(repo.dir, LOCAL_TERMS_FILE), JSON.stringify(['local']) + '\n', 'utf8');
+      gitIn(repo.dir, ['add', '-f', LOCAL_TERMS_FILE]);
+      fs.writeFileSync(path.join(repo.dir, TERMS_FILE), JSON.stringify(['machine']) + '\n', 'utf8');
+
+      const leaks = withTempHomeEnv(home, () => findNeutralityTermsLeaks(repo.dir));
+      assert.equal(leaks.length, 2, `期望 2 条去重结果，实际: ${JSON.stringify(leaks)}`);
+
+      const res = runCli(MIGRATE, ['guard-commit'], { cwd: repo.dir, env: probeEnv(home) });
+      assert.equal(res.status, 2, `期望退出码 2: stdout=${res.stdout} stderr=${res.stderr}`);
+      assert.equal(
+        countOccurrences(res.stderr, LOCAL_TERMS_FILE),
+        1,
+        `stderr 中 ${LOCAL_TERMS_FILE} 应恰好出现 1 次: ${res.stderr}`
+      );
+      assert.equal(
+        countOccurrences(res.stderr, TERMS_FILE),
+        1,
+        `stderr 中 ${TERMS_FILE} 应恰好出现 1 次: ${res.stderr}`
+      );
+    } finally {
+      repo.cleanup();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   }
 });

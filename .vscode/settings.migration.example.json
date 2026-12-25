@@ -6,7 +6,7 @@
   // 仅自动放行严格锚定、线性时间且不含 shell 元字符或反斜杠转义的本地迁移/对账子命令、类型检查、构建、定向单测（禁止 --passWithNoTests）及安全本地 git 操作；
   // 严禁放行 git push / reset / rm / git add . / git add -A / git commit --no-verify / -n / --amend / -a / -c
   "github.copilot.chat.agent.terminal.allowList": {
-    "/^node \\.github\\/skills\\/migrate-core\\/scripts\\/migrate\\.mjs (?:probe-exemplar|probe-legacy|plan|bootstrap-done|bootstrap-fail|codemod|wave-next|start-migrate|mark-migrated|block-module|status|report)(?:[ \\t]+(?:(?:--?[A-Za-z0-9_-]+=)?(?:'[^'\\\\;&|`$<>\\r\\n]+'|\"[^\"\\\\;&|`$<>\\r\\n]+\")|[^ \\t\"'\\\\;&|`$<>\\r\\n]+))*$/": true,
+    "/^node \\.github\\/skills\\/migrate-core\\/scripts\\/migrate\\.mjs (?:probe-exemplar|probe-legacy|plan|bootstrap-done|bootstrap-fail|codemod|wave-next|start-migrate|mark-migrated|block-module|guard-commit|status|report)(?:[ \\t]+(?:(?:--?[A-Za-z0-9_-]+=)?(?:'[^'\\\\;&|`$<>\\r\\n]+'|\"[^\"\\\\;&|`$<>\\r\\n]+\")|[^ \\t\"'\\\\;&|`$<>\\r\\n]+))*$/": true,
     "/^node \\.github\\/skills\\/migrate-core\\/scripts\\/parity\\.mjs (?:init|adopt|verify-map|status|next|audit|diagnose|verify-diagnosis|start-fix|mark-fixed|recheck|mark-verified|reopen|quarantine|restore-patch|retry|unblock-plan|sync-legacy|preflight|e2e-init|e2e-run|dirty-check|run-tests|report)(?![^\\\\;&|`$<>\\r\\n]*(?:passWithNoTests|pass-with-no-tests))(?:[ \\t]+(?:(?:--?[A-Za-z0-9_-]+=)?(?:'[^'\"\\\\;&|`$<>\\r\\n]+'|\"[^'\"\\\\;&|`$<>\\r\\n]+\")|[^ \\t\"'\\\\;&|`$<>\\r\\n]+))*$/": true,
     "/^npx tsc --noEmit$/": true,
     "/^npm run build$/": true,

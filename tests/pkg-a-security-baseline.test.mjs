@@ -113,6 +113,7 @@ test('allowList regexes allow safe migration, parity, test, and git commands', (
     'start-migrate',
     'mark-migrated',
     'block-module',
+    'guard-commit',
     'status',
     'report'
   ];
@@ -153,6 +154,7 @@ test('allowList regexes allow safe migration, parity, test, and git commands', (
     'node .github/skills/migrate-core/scripts/parity.mjs run-tests mod1 --cmd "npx vitest run a.test.ts"',
     "node .github/skills/migrate-core/scripts/migrate.mjs block-module mod1 --reason 'blocked'",
     "node .github/skills/migrate-core/scripts/migrate.mjs bootstrap-fail --reason 'err'",
+    'node .github/skills/migrate-core/scripts/migrate.mjs guard-commit --json',
     'npx tsc --noEmit',
     'npm run build',
     'npx vitest related --run src/a.ts',
@@ -220,6 +222,8 @@ test('allowList regexes reject dangerous git flags, unknown subcommands, and she
     'node .github/skills/migrate-core/scripts/parity.mjs status && git push',
     'node .github/skills/migrate-core/scripts/parity.mjs unknown-cmd',
     'node .github/skills/migrate-core/scripts/migrate.mjs unknown-cmd',
+    'node .github/skills/migrate-core/scripts/migrate.mjs guard-commit && git push',
+    'node .github/skills/migrate-core/scripts/migrate.mjs guard-commit; whoami',
     'npx jest --findRelatedTests a.ts | sh',
     'npx jest --passWithNoTests',
     'npx jest --passWithNoTests=true',
@@ -269,7 +273,9 @@ test('every allowList regex executes in strictly linear time (< 100ms on 20,000-
     'node .github/skills/migrate-core/scripts/parity.mjs run-tests mod1 --cmd ' + ' '.repeat(20000) + '"npx vitest run a.test.ts"',
     'node .github/skills/migrate-core/scripts/parity.mjs run-tests' + ' '.repeat(20000) + ';',
     'node .github/skills/migrate-core/scripts/migrate.mjs status' + ' '.repeat(20000) + '--json',
-    'node .github/skills/migrate-core/scripts/migrate.mjs status' + ' '.repeat(20000) + ';'
+    'node .github/skills/migrate-core/scripts/migrate.mjs status' + ' '.repeat(20000) + ';',
+    'node .github/skills/migrate-core/scripts/migrate.mjs guard-commit' + ' '.repeat(20000) + '--json',
+    'node .github/skills/migrate-core/scripts/migrate.mjs guard-commit' + ' '.repeat(20000) + ';'
   ];
 
   for (const { pattern, re } of compiled) {
@@ -302,7 +308,10 @@ test('.gitignore covers sensitive/runtime paths and keeps .parity/allowed-diffs.
     '.migrate/*-profile.json',
     '.migrate/migration-blueprint.json',
     '.migrate/state.json',
-    '.migrate/history.jsonl'
+    '.migrate/history.jsonl',
+    '.neutrality-terms.local.json',
+    'neutrality-terms.json',
+    'neutrality-terms.state.json'
   ];
   const existingEntries = [
     'node_modules/',
@@ -339,7 +348,10 @@ test('.gitignore covers sensitive/runtime paths and keeps .parity/allowed-diffs.
     '.migrate/history.jsonl',
     '.parity/e2e-report.md',
     '.parity/preflight-report.md',
-    '.parity/e2e-auth-profile.json'
+    '.parity/e2e-auth-profile.json',
+    '.neutrality-terms.local.json',
+    'neutrality-terms.json',
+    'neutrality-terms.state.json'
   ];
   for (const sample of ignoredSamples) {
     const res = spawnSync('git', ['check-ignore', '--no-index', sample], {

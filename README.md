@@ -257,7 +257,7 @@ node .github/skills/migrate-core/scripts/migrate.mjs plan --mode strict-parity -
 
 - `❌ 未找到标杆新项目目录: ../exemplar-app` / `❌ 未找到老项目目录: ../nope` → `--dir` 指向的目录不存在，检查路径（已验证）。没有独立标杆时把第一条命令换成 `probe-exemplar --dir .`，用目标新项目自己当标杆。
 - `技术栈: vanilla | 文件: 0 | 模块: 0` → 目录存在但里面没有源码，`--dir` 指错层级了。老项目**推荐指到仓库根** `../legacy-ref`（能读到 `package.json`，技术栈识别正确）；指到 `../legacy-ref/src` 也能探测成功，但读不到 `package.json`，技术栈会退化成 `vanilla`（已验证）。
-- `FMK_NEUTRALITY_HOME` 指向任何 git 仓库工作树内（含 symlink 解析后的真实路径）→ 探测以退出码 `2` 直接失败且不创建目录、不写入任何文件（报错：`❌ 内部名称清单目录位于 git 仓库工作树内（...），为保证清单永不上传，已拒绝生成。请把 FMK_NEUTRALITY_HOME 指向任何 git 仓库之外的目录。`），请将该环境变量改到所有 git 仓库之外后重试。
+- `FMK_NEUTRALITY_HOME` 指向任何 git 仓库工作树内（含 symlink 解析后的真实路径）→ 探测以退出码 `2` 直接失败且不创建目录、不写入任何文件（报错：`❌ 内部名称清单目录（~/...）位于 git 仓库工作树内，清单目录不得位于任何 git 仓库工作树内，为保证清单永不上传，已拒绝生成。请将 FMK_NEUTRALITY_HOME 移出所有 git 仓库工作树后重试。`；位于主目录外时前缀为 `❌ FMK_NEUTRALITY_HOME 指向的目录位于 git 仓库工作树内……`，绝不打印本机绝对路径），请将该环境变量改到所有 git 仓库之外后重试。
 - `.migrate/exemplar-playbook.md` 里写「未自动匹配到样板文件」→ 标杆是空骨架，见步骤 1 的说明。
 - 上面「应该看到」的输出节选来自 `--dir .`（目标新项目自身当标杆）；**用 `../exemplar-app` 这个推荐姿势未在本次验证**。
 
@@ -933,7 +933,7 @@ npm run typecheck # scripts/typecheck-repo.mjs：parity-e2e.spec.ts 类型校验
 - 内置通用规则：拦截内部口吻的通用表述、`.env*` 入库与本机绝对路径（规则本身不含任何具体组织名称）；
 - 通用结构守卫：套件脚本不得硬编码项目专属鉴权路由，只允许 `/login`、`/signin`、`/oauth`、`/callback`、`/auth/callback`、`/sso` 等通用默认值，其余必须来自 `.parity/project-rules.json` 的 `authRoutePatterns`；
 - 本地词表（可选、不入库）：环境变量 `FMK_NEUTRALITY_TERMS`（JSON 字符串数组）**存在即完全覆盖**；缺省时自动合并仓库根目录 `.neutrality-terms.local.json`（已在 `.gitignore` 忽略）与本机内部名称清单（默认 `<homedir>/.frontend-migration-kit/neutrality-terms.json`，可用 `FMK_NEUTRALITY_HOME` 覆盖目录），`lint` 与测试会按该词表扫描 `.github/`、`README.md`、`CHANGELOG.md`、`.parity/`、`.vscode/`；
-- 提交拦截与防泄漏守卫：`migrate.mjs guard-commit` 与 `bootstrap-done` / `mark-migrated` / `wave-next` / `parity.mjs quarantine` / `parity.mjs restore-patch` 均调用同一 fail-closed 守卫（命中退出码 `2`，git 失败退出码 `3`），`npm run lint` 的 `[terms-leak]` 检查也会拒绝被 git 跟踪的清单文件（见下方「内部名称清单」）。
+- 提交拦截与防泄漏守卫：`migrate.mjs guard-commit` 与 `bootstrap-done` / `mark-migrated` / `wave-next` / `parity.mjs quarantine` / `parity.mjs restore-patch` / `parity.mjs mark-fixed` / `parity.mjs dirty-check` / `parity.mjs next` 均调用同一 fail-closed 守卫（命中退出码 `2`，git 失败退出码 `3`），`npm run lint` 的 `[terms-leak]` 检查也会拒绝被 git 跟踪的清单文件（见下方「内部名称清单」）。
 
 ## 内部名称清单
 
@@ -944,7 +944,7 @@ npm run typecheck # scripts/typecheck-repo.mjs：parity-e2e.spec.ts 类型校验
 - **放在哪里**：默认 `<homedir>/.frontend-migration-kit/neutrality-terms.json`（顶层 JSON 字符串数组），可用环境变量 `FMK_NEUTRALITY_HOME` 覆盖目录；同目录下另有 `neutrality-terms.state.json` 记录曾经自动识别过的候选。
 - **目录必须在仓库之外（强制）**：生成前先用 realpath 解析清单目录的真实路径（含 symlink），只要它落在**任何** git 仓库工作树内（工具仓库、当前项目、每个被探测项目及其 worktree，以及**清单目录自身所属的仓库**），探测直接失败并给出中文提示，绝不创建目录、绝不写入任何文件。清单目录自身的判定直接用文件系统向上查找 `.git`（目录或 worktree 指针文件），不依赖 git 可执行文件，git 不可用时同样生效。
 - **终端输出不泄露本机绝对路径**：人工模式下 stderr 只打印缩写路径（清单目录位于使用者主目录下时显示为 `~/...`）或仅文件名加「本机、仓库之外」的说明，同时仍会打印清单条目本身与「可手动增删」的指引；`--json` 模式只报数量。
-- **为什么不会上传**：清单写在仓库之外，任何 `git add -A` 都拿不到它；同时探测会幂等地把三个清单文件名（`.neutrality-terms.local.json`、`neutrality-terms.json`、`neutrality-terms.state.json`）追加进 `.git/info/exclude`（仓库内确有清单文件时再补根 `.gitignore`），`migrate.mjs guard-commit` 与 `bootstrap-done` / `mark-migrated` / `wave-next` / `parity.mjs quarantine` / `parity.mjs restore-patch` 会拦截任何进入暂存区或工作区的清单文件，`npm run lint` 也会拒绝被 git 跟踪的清单文件。守卫按 fail-closed 设计：git 调用失败一律非零退出并报错，绝不当作「没有清单」放行；路径解析使用 `-z`（NUL 分隔），带引号、换行或重命名的特殊文件名同样无法绕过。
+- **为什么不会上传**：清单写在仓库之外，任何 `git add -A` 都拿不到它；同时探测会幂等地把三个清单文件名（`.neutrality-terms.local.json`、`neutrality-terms.json`、`neutrality-terms.state.json`）追加进 `.git/info/exclude`（仓库内确有清单文件时再补根 `.gitignore`），`migrate.mjs guard-commit` 与 `bootstrap-done` / `mark-migrated` / `wave-next` / `parity.mjs quarantine` / `parity.mjs restore-patch` / `parity.mjs mark-fixed` / `parity.mjs dirty-check` / `parity.mjs next` 会拦截任何进入暂存区或工作区的清单文件，`npm run lint` 也会拒绝被 git 跟踪的清单文件。守卫按 fail-closed 设计：git 调用失败一律非零退出并报错，绝不当作「没有清单」放行；路径解析使用 `-z`（NUL 分隔），带引号、换行或重命名的特殊文件名同样无法绕过。
 - **怎么手动增删**：直接编辑该 JSON 数组即可。手动添加的条目永远保留；手动删除的自动条目不会在下次探测时被重新加回。清单或状态文件损坏时探测会报错并保留原文件，不会静默覆盖。
 - **安全边界**：识别过程对被探测项目严格只读，绝不读取 `.env*`，也不会把作者姓名或邮箱写进清单；`.npmrc` 按行流式读取，内存中同一时刻只有当前一行，任何含鉴权关键字（`auth`、`token`、`passw`、`secret`、`cert`、`key`）的行整行立即丢弃，不进入任何待处理文本。
 

@@ -1872,6 +1872,7 @@ function cmdVerifyMap(flags = {}) {
 }
 
 function cmdDirtyCheck(flags = {}) {
+  assertNoNeutralityTermsInGit(CWD);
   const dirty = getDirtyWorkspaceFiles(CWD);
   if (flags.json) {
     console.log(JSON.stringify({ clean: dirty.length === 0, dirtyFiles: dirty }, null, 2));
@@ -2119,6 +2120,7 @@ function computeNextAction(flags = {}) {
 }
 
 function cmdNext(flags) {
+  assertNoNeutralityTermsInGit(CWD);
   const res = computeNextAction(flags);
   if (flags.json) {
     console.log(JSON.stringify(res, null, 2));
@@ -2644,6 +2646,7 @@ function cmdStartFix(modName) {
 }
 
 function cmdMarkFixed(modName, flags) {
+  assertNoNeutralityTermsInGit(CWD);
   const mod = requireModule(modName);
   const state = readJson(STATE_PATH, { modules: {} });
   const prev = state.modules[modName] || {};
