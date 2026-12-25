@@ -5,6 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { initTempGitRepo, runCli } from './helpers/test-env.mjs';
+import { buildNeutralityRules, loadExtraNeutralityTerms } from './helpers/neutrality.mjs';
+import {
+  TERMS_FILE_BASENAMES,
+  collectInternalNameCandidates,
+  forEachFileLine,
+  isInsideOrEqual,
+  isTermsFilePath,
+  normalizeRelPath
+} from '../.github/skills/migrate-core/scripts/lib/neutrality-terms.mjs';
 
 // 本地「内部名称清单」：探测时自动生成在仓库之外，且从机制上保证不会被提交。
 // 所有夹具名称均为明显虚构（fictitiouscorp），不指向任何真实组织。
@@ -479,5 +488,451 @@ test('发布面走查：.parity 产物、parity 控制台输出与仓库外 e2e 
     fs.rmSync(e2eDir, { recursive: true, force: true });
     repo.cleanup();
     fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 反例：清单目录必须在任何 git 工作树之外（硬性），且绝不写入
+// ---------------------------------------------------------------------------
+
+function writeParityBase(root, modules = [], state = { modules: {} }) {
+  const write = (rel, obj) => {
+    const abs = path.join(root, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, JSON.stringify(obj, null, 2) + '\n', 'utf8');
+  };
+  write('.parity/config.json', {
+    legacyRoot: 'old',
+    newRoot: 'src',
+    sinceRev: null,
+    lastLegacyHead: null,
+    unitTest: { framework: 'none', runCmd: null }
+  });
+  write('.parity/project-rules.json', { adapted: true, authRoutePatterns: [] });
+  write('.parity/modules.json', { modules, deprecatedOldFiles: [], ignoredNewFiles: [] });
+  write('.parity/state.json', state);
+  write('.parity/ledger.json', { fingerprints: {} });
+}
+
+test('probe-exemplar 首次运行即在仓库之外生成清单，且不泄露 state 路径与条目', () => {
+  const repo = initTempGitRepo({
+    'exemplar/package.json': {
+      name: '@fictitiouscorp/exemplar-app',
+      version: '1.0.0',
+      repository: { type: 'git', url: 'git+https://git.fictitiouscorp-internal.test/fictitiouscorp/exemplar-app.git' },
+      dependencies: { '@fictitiouscorp/ui-kit': '1.0.0', lit: '^3.1.0' }
+    },
+    'exemplar/src/badge.js':
+      "import { LitElement } from 'lit';\nexport class FictitiousBadgeBase extends LitElement {}\ncustomElements.define('fictitiouscorp-badge', FictitiousBadgeBase);\n",
+    'exemplar/src/api.js': "export const api = 'https://api.fictitiouscorp-internal.test/v1/orders';\n"
+  });
+  const home = makeHome();
+  try {
+    const res = runCli(MIGRATE, ['probe-exemplar', '--dir', 'exemplar', '--json'], {
+      cwd: repo.dir,
+      env: probeEnv(home)
+    });
+    assert.equal(res.status, 0, 'probe-exemplar failed: ' + res.stderr + res.stdout);
+
+    const terms = readTerms(home);
+    assert.ok(Array.isArray(terms) && terms.length > 0, '首次 probe-exemplar 必须生成清单');
+    assert.ok(
+      terms.some((t) => t.toLowerCase().includes('fictitiouscorp')),
+      '缺少候选: ' + JSON.stringify(terms)
+    );
+
+    const statePath = path.join(home, STATE_FILE);
+    assert.ok(fs.existsSync(statePath), '应生成 state 文件');
+    assert.ok(!statePath.startsWith(repo.dir + path.sep), 'state 文件必须位于仓库之外');
+    assert.ok(!res.stdout.includes(statePath), '--json 输出不得包含 state 路径');
+    assert.ok(!res.stderr.includes(statePath), 'stderr 不得包含 state 路径');
+
+    for (const file of collectFilesRecursive(path.join(repo.dir, '.migrate'))) {
+      const text = fs.readFileSync(file, 'utf8');
+      assert.ok(!text.includes(statePath), '产物不得包含 state 路径: ' + file);
+      assert.ok(!text.includes('npm.fictitiouscorp-internal.test'), '产物不得包含清单条目: ' + file);
+    }
+
+    // state 必须记录自动候选；且整份 state 内容块与本机清单路径都不得进入输出或产物。
+    // 注意：单个条目本身（如标杆项目自己的包名 / 标签前缀）属于迁移核心数据，
+    // 按主人决定不做逐条脱敏，这里只断言「完整清单内容块」与本机路径不外泄。
+    const stateRaw = fs.readFileSync(statePath, 'utf8');
+    const autoTerms = JSON.parse(stateRaw).autoTerms || [];
+    assert.ok(autoTerms.length > 0, 'state 必须记录自动候选');
+    const stateBlob = JSON.stringify(autoTerms);
+    assert.ok(!res.stdout.includes(stateBlob), '--json 输出不得包含完整 state 内容块');
+    assert.ok(!res.stderr.includes(stateBlob), 'stderr 不得包含完整 state 内容块');
+    for (const file of collectFilesRecursive(path.join(repo.dir, '.migrate'))) {
+      const text = fs.readFileSync(file, 'utf8');
+      assert.ok(!text.includes(stateBlob), '产物不得包含完整 state 内容块: ' + file);
+    }
+
+    const status = gitIn(repo.dir, ['status', '--porcelain', '-uall']);
+    assert.ok(!status.includes(TERMS_FILE), '本机清单不得出现在 git status: ' + status);
+    assert.ok(!status.includes(STATE_FILE), 'state 文件不得出现在 git status: ' + status);
+  } finally {
+    repo.cleanup();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('覆盖目录落在 CWD 仓库内：探测直接失败，绝不写入任何文件', () => {
+  const { repo } = withLegacyRepo();
+  const insideHome = path.join(repo.dir, 'machine-terms');
+  try {
+    const before = snapshotDir(repo.dir);
+    const res = runCli(MIGRATE, ['probe-legacy', '--dir', 'legacy-app'], {
+      cwd: repo.dir,
+      env: probeEnv(insideHome)
+    });
+    assert.notEqual(res.status, 0, '仓库内覆盖目录必须失败: ' + res.stdout + res.stderr);
+    assert.match(res.stderr, /git 仓库工作树内/, '必须给出明确中文提示: ' + res.stderr);
+    assert.equal(fs.existsSync(insideHome), false, '绝不能创建仓库内的清单目录');
+    assert.equal(fs.existsSync(path.join(repo.dir, TERMS_FILE)), false, '绝不能写入清单文件');
+    assert.equal(fs.existsSync(path.join(repo.dir, STATE_FILE)), false, '绝不能写入 state 文件');
+
+    const after = snapshotDir(repo.dir);
+    assert.deepEqual([...after.keys()].sort(), [...before.keys()].sort(), '失败时不得新增或删除工作区文件');
+    for (const [rel, content] of before) {
+      assert.equal(after.get(rel), content, '失败时不得改写工作区文件: ' + rel);
+    }
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('覆盖目录落在外部 --dir 业务仓库内：探测直接失败，绝不写入任何文件', () => {
+  const { repo, home } = withLegacyRepo();
+  const external = initTempGitRepo({
+    'package.json': { name: '@fictitiouscorp/external-app', version: '1.0.0' },
+    'src/index.js': "export const api = 'https://api.fictitiouscorp-internal.test/v1';\n"
+  });
+  const insideExternal = path.join(external.dir, 'nested-terms');
+  try {
+    const res = runCli(MIGRATE, ['probe-exemplar', '--dir', external.dir], {
+      cwd: repo.dir,
+      env: probeEnv(insideExternal)
+    });
+    assert.notEqual(res.status, 0, '外部仓库内覆盖目录必须失败: ' + res.stdout + res.stderr);
+    assert.match(res.stderr, /git 仓库工作树内/, '必须给出明确中文提示: ' + res.stderr);
+    assert.equal(fs.existsSync(insideExternal), false, '绝不能创建外部仓库内的清单目录');
+    assert.equal(fs.existsSync(path.join(external.dir, TERMS_FILE)), false, '绝不能写入外部仓库');
+    assert.equal(fs.existsSync(path.join(external.dir, STATE_FILE)), false, '绝不能写入外部仓库');
+    assert.equal(readTerms(home), null, '失败时不得写入任何清单');
+  } finally {
+    external.cleanup();
+    repo.cleanup();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('symlink 指向仓库内：探测直接失败，绝不写入任何文件', () => {
+  const { repo, home } = withLegacyRepo();
+  const linkDir = path.join(repo.dir, 'link-terms');
+  const linkParent = fs.mkdtempSync(path.join(os.tmpdir(), 'fmk-neutrality-link-'));
+  const link = path.join(linkParent, 'neutrality-home');
+  try {
+    fs.symlinkSync(linkDir, link, 'dir');
+    const res = runCli(MIGRATE, ['probe-legacy', '--dir', 'legacy-app'], {
+      cwd: repo.dir,
+      env: probeEnv(link)
+    });
+    assert.notEqual(res.status, 0, 'symlink 指向仓库内必须失败: ' + res.stdout + res.stderr);
+    assert.match(res.stderr, /git 仓库工作树内/, '必须给出明确中文提示: ' + res.stderr);
+    assert.equal(fs.existsSync(linkDir), false, '绝不能通过 symlink 在仓库内落盘');
+    assert.equal(fs.existsSync(path.join(repo.dir, TERMS_FILE)), false, '绝不能写入清单文件');
+    assert.equal(fs.existsSync(path.join(repo.dir, STATE_FILE)), false, '绝不能写入 state 文件');
+  } finally {
+    repo.cleanup();
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(linkParent, { recursive: true, force: true });
+  }
+});
+
+test('忽略规则与守卫同时覆盖三个清单文件名', () => {
+  const { repo, home } = withLegacyRepo({ '.gitignore': 'node_modules/\n' });
+  try {
+    for (const name of [...TERMS_FILE_BASENAMES]) {
+      fs.writeFileSync(path.join(repo.dir, name), JSON.stringify(['fictitiouscorp']) + '\n', 'utf8');
+    }
+    const res = runCli(MIGRATE, ['probe-legacy', '--dir', 'legacy-app'], {
+      cwd: repo.dir,
+      env: probeEnv(home)
+    });
+    assert.equal(res.status, 0, 'probe-legacy failed: ' + res.stderr);
+
+    const gitignore = fs.readFileSync(path.join(repo.dir, '.gitignore'), 'utf8');
+    assert.ok(gitignore.includes('node_modules/'), '不得改写已有 .gitignore 内容');
+    for (const name of [...TERMS_FILE_BASENAMES]) {
+      const lines = gitignore.split(/\r?\n/).filter((l) => l.trim() === name);
+      assert.equal(lines.length, 1, '.gitignore 必须含且仅含一条 ' + name + ' 规则: ' + gitignore);
+    }
+
+    const exclude = fs.readFileSync(path.join(repo.dir, '.git/info/exclude'), 'utf8');
+    for (const name of [...TERMS_FILE_BASENAMES]) {
+      assert.ok(exclude.includes(name), '.git/info/exclude 必须含 ' + name + ': ' + exclude);
+    }
+
+    const status = gitIn(repo.dir, ['status', '--porcelain', '-uall']);
+    for (const name of [...TERMS_FILE_BASENAMES]) {
+      assert.ok(!status.includes(name), name + ' 不得出现在 git status: ' + status);
+    }
+  } finally {
+    repo.cleanup();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('三个清单文件名任一被暂存或出现在工作区都被守卫拦截', () => {
+  for (const name of [...TERMS_FILE_BASENAMES]) {
+    const repo = initTempGitRepo({ 'src/a.js': 'export const a = 1;\n' });
+    const home = makeHome();
+    try {
+      fs.writeFileSync(path.join(repo.dir, name), JSON.stringify(['fictitiouscorp']) + '\n', 'utf8');
+      gitIn(repo.dir, ['add', '-f', name]);
+      const staged = runCli(MIGRATE, ['guard-commit'], { cwd: repo.dir, env: probeEnv(home) });
+      assert.notEqual(staged.status, 0, name + ' 被暂存必须被拦截');
+      assert.match(staged.stderr, /清单文件不得提交/);
+
+      gitIn(repo.dir, ['reset', 'HEAD', '--', name]);
+      const worktree = runCli(MIGRATE, ['guard-commit'], { cwd: repo.dir, env: probeEnv(home) });
+      assert.notEqual(worktree.status, 0, name + ' 在工作区必须被拦截');
+      assert.match(worktree.stderr, /清单文件不得提交/);
+    } finally {
+      repo.cleanup();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 反例：守卫 fail-closed、特殊文件名、restore-patch
+// ---------------------------------------------------------------------------
+
+test('git 调用失败时守卫 fail-closed（非零退出），不得当作无泄露', () => {
+  const nonGit = fs.mkdtempSync(path.join(os.tmpdir(), 'fmk-non-git-'));
+  const home = makeHome();
+  try {
+    const res = runCli(MIGRATE, ['guard-commit'], { cwd: nonGit, env: probeEnv(home) });
+    assert.notEqual(res.status, 0, '非 git 目录必须非零退出: ' + res.stdout + res.stderr);
+    assert.match(res.stderr, /守卫按失败处理|无法确认清单文件状态/, '必须给出明确错误: ' + res.stderr);
+    assert.ok(!res.stdout.includes('守卫通过'), '绝不能打印通过');
+  } finally {
+    fs.rmSync(nonGit, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('git 可执行文件缺失时守卫同样 fail-closed', () => {
+  const repo = initTempGitRepo({ 'src/a.js': 'export const a = 1;\n' });
+  const home = makeHome();
+  const emptyBin = fs.mkdtempSync(path.join(os.tmpdir(), 'fmk-empty-bin-'));
+  try {
+    const res = runCli(MIGRATE, ['guard-commit'], {
+      cwd: repo.dir,
+      env: { ...probeEnv(home), PATH: emptyBin }
+    });
+    assert.notEqual(res.status, 0, 'git 不可用必须非零退出: ' + res.stdout + res.stderr);
+    assert.ok(!res.stdout.includes('守卫通过'), '绝不能打印通过');
+  } finally {
+    fs.rmSync(emptyBin, { recursive: true, force: true });
+    repo.cleanup();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('带引号 / 换行 / 重命名的特殊文件名无法绕过守卫', () => {
+  const repo = initTempGitRepo({ 'src/a.js': 'export const a = 1;\n' });
+  const home = makeHome();
+  const weirdDir = 'q"uote\ndir';
+  const weirdPath = path.posix.join(weirdDir, TERMS_FILE);
+  try {
+    fs.mkdirSync(path.join(repo.dir, weirdDir), { recursive: true });
+    fs.writeFileSync(path.join(repo.dir, weirdPath), JSON.stringify(['fictitiouscorp']) + '\n', 'utf8');
+    gitIn(repo.dir, ['add', '-f', '--', weirdPath]);
+
+    const staged = runCli(MIGRATE, ['guard-commit'], { cwd: repo.dir, env: probeEnv(home) });
+    assert.notEqual(staged.status, 0, '特殊文件名被暂存必须被拦截: ' + staged.stdout + staged.stderr);
+    assert.match(staged.stderr, /清单文件不得提交/);
+
+    gitIn(repo.dir, ['reset', 'HEAD', '--', weirdPath]);
+    fs.rmSync(path.join(repo.dir, weirdPath), { force: true });
+    fs.rmSync(path.join(repo.dir, weirdDir), { recursive: true, force: true });
+
+    fs.writeFileSync(path.join(repo.dir, 'plain-name.json'), JSON.stringify(['x']) + '\n', 'utf8');
+    gitIn(repo.dir, ['add', '-f', 'plain-name.json']);
+    gitIn(repo.dir, ['commit', '-q', '--no-verify', '-m', 'add plain']);
+    gitIn(repo.dir, ['mv', 'plain-name.json', TERMS_FILE]);
+
+    const renamed = runCli(MIGRATE, ['guard-commit'], { cwd: repo.dir, env: probeEnv(home) });
+    assert.notEqual(renamed.status, 0, '重命名到清单文件名必须被拦截: ' + renamed.stdout + renamed.stderr);
+    assert.match(renamed.stderr, /清单文件不得提交/);
+  } finally {
+    repo.cleanup();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('restore-patch 恢复补丁或复制备份前先跑守卫，命中即拒绝', () => {
+  const repo = initTempGitRepo({ 'src/m.ts': 'export const m = 1;\n' });
+  const home = makeHome();
+  try {
+    writeParityBase(repo.dir, [
+      { name: 'mod-m', layer: 1, summary: 'm', oldPaths: ['old/m.js'], newPaths: ['src/m.ts'] }
+    ]);
+    gitIn(repo.dir, ['add', '-A']);
+    gitIn(repo.dir, ['commit', '-q', '--no-verify', '-m', 'chore: init parity']);
+
+    fs.writeFileSync(path.join(repo.dir, 'src/m.ts'), 'export const m = 2;\n', 'utf8');
+    const patch = gitIn(repo.dir, ['diff', '--', 'src/m.ts']);
+    const quarantine = path.join(repo.dir, '.parity/quarantine');
+    fs.mkdirSync(path.join(quarantine, 'mod-m-untracked/src'), { recursive: true });
+    fs.writeFileSync(path.join(quarantine, 'mod-m.patch'), patch, 'utf8');
+    fs.writeFileSync(path.join(quarantine, 'mod-m-untracked/src/extra.ts'), 'export const extra = 1;\n', 'utf8');
+    gitIn(repo.dir, ['checkout', '--', 'src/m.ts']);
+
+    fs.writeFileSync(path.join(repo.dir, LOCAL_TERMS_FILE), JSON.stringify(['fictitiouscorp']) + '\n', 'utf8');
+    gitIn(repo.dir, ['add', '-f', LOCAL_TERMS_FILE]);
+
+    const blocked = runCli(PARITY, ['restore-patch', 'mod-m'], { cwd: repo.dir, env: probeEnv(home) });
+    assert.notEqual(blocked.status, 0, 'restore-patch 必须拒绝: ' + blocked.stdout + blocked.stderr);
+    assert.match(blocked.stderr, /清单文件不得提交/, '必须给出明确中文提示: ' + blocked.stderr);
+    assert.equal(fs.readFileSync(path.join(repo.dir, 'src/m.ts'), 'utf8'), 'export const m = 1;\n', '补丁不得被应用');
+    assert.equal(fs.existsSync(path.join(repo.dir, 'src/extra.ts')), false, '备份不得被复制');
+
+    gitIn(repo.dir, ['reset', 'HEAD', '--', LOCAL_TERMS_FILE]);
+    fs.rmSync(path.join(repo.dir, LOCAL_TERMS_FILE), { force: true });
+    const ok = runCli(PARITY, ['restore-patch', 'mod-m'], { cwd: repo.dir, env: probeEnv(home) });
+    assert.equal(ok.status, 0, '移除清单后应恢复: ' + ok.stderr + ok.stdout);
+    assert.equal(fs.readFileSync(path.join(repo.dir, 'src/m.ts'), 'utf8'), 'export const m = 2;\n');
+    assert.equal(fs.existsSync(path.join(repo.dir, 'src/extra.ts')), true);
+  } finally {
+    repo.cleanup();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 反例：state 损坏不静默丢失、.npmrc 流式读取、读取语义、路径规范化
+// ---------------------------------------------------------------------------
+
+test('state 文件损坏时探测失败并保留原文件，不静默丢失手动删除记录', () => {
+  const { repo, home } = withLegacyRepo();
+  try {
+    const first = runCli(MIGRATE, ['probe-legacy', '--dir', 'legacy-app'], { cwd: repo.dir, env: probeEnv(home) });
+    assert.equal(first.status, 0, '首次探测失败: ' + first.stderr);
+
+    const statePath = path.join(home, STATE_FILE);
+    const broken = '{ "autoTerms": [broken';
+    fs.writeFileSync(statePath, broken, 'utf8');
+    const termsBefore = readTerms(home);
+
+    const second = runCli(MIGRATE, ['probe-legacy', '--dir', 'legacy-app'], { cwd: repo.dir, env: probeEnv(home) });
+    assert.notEqual(second.status, 0, 'state 损坏必须失败: ' + second.stdout + second.stderr);
+    assert.equal(fs.readFileSync(statePath, 'utf8'), broken, '损坏的 state 原文件必须保留，不得覆盖');
+    assert.deepEqual(readTerms(home), termsBefore, '清单不得被改写');
+  } finally {
+    repo.cleanup();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('.npmrc 按行流式读取：凭据行不进入待处理文本', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmk-npmrc-'));
+  try {
+    const npmrc = path.join(dir, '.npmrc');
+    fs.writeFileSync(
+      npmrc,
+      [
+        'registry=https://npm.fictitiouscorp-internal.test/',
+        '//npm.fictitiouscorp-internal.test/:_authToken=LEAK_ME_NOT_TOKEN_VALUE',
+        '@fictitiouscorp:registry=https://scope.fictitiouscorp-internal.test/',
+        'certfile=/etc/LEAK_ME_NOT_CERT.pem',
+        'passwd=LEAK_ME_NOT_PASSWORD_VALUE',
+        'registry=https://second.fictitiouscorp-internal.test/'
+      ].join('\n'),
+      'utf8'
+    );
+
+    const seen = [];
+    let longestLine = 0;
+    forEachFileLine(npmrc, (line) => {
+      longestLine = Math.max(longestLine, line.length);
+      if (/auth|token|passw|secret|cert|key/i.test(line)) return;
+      const m = /^\s*(?:@[^\s:=]+\s*:\s*)?registry\s*=\s*(\S+)\s*$/i.exec(line);
+      if (m) seen.push(m[1]);
+    });
+
+    assert.deepEqual(
+      seen,
+      [
+        'https://npm.fictitiouscorp-internal.test/',
+        'https://scope.fictitiouscorp-internal.test/',
+        'https://second.fictitiouscorp-internal.test/'
+      ],
+      '只应保留 registry 行'
+    );
+    assert.ok(!seen.some((s) => s.includes('LEAK_ME_NOT')), '凭据值不得进入待处理文本');
+    assert.ok(longestLine < 4096, '流式读取不得把整份文件读进内存');
+
+    const candidates = collectInternalNameCandidates({ projectDirs: [dir], stacks: [] });
+    const blob = JSON.stringify(candidates);
+    assert.ok(!blob.includes('LEAK_ME_NOT'), '候选不得包含凭据值: ' + blob);
+    assert.ok(blob.includes('npm.fictitiouscorp-internal.test'), '应识别 registry 主机: ' + blob);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('读取语义：FMK_NEUTRALITY_TERMS 存在即完全覆盖（不读 local 与本机清单）', () => {
+  const home = makeHome();
+  const savedEnv = process.env.FMK_NEUTRALITY_TERMS;
+  const savedHome = process.env.FMK_NEUTRALITY_HOME;
+  try {
+    fs.writeFileSync(path.join(home, TERMS_FILE), JSON.stringify(['machine-only-term']) + '\n', 'utf8');
+    process.env.FMK_NEUTRALITY_HOME = home;
+
+    process.env.FMK_NEUTRALITY_TERMS = JSON.stringify(['env-only-term']);
+    assert.deepEqual(loadExtraNeutralityTerms(), ['env-only-term'], 'env 存在即覆盖');
+    const labels = buildNeutralityRules().filter((r) => r.label.startsWith('local term'));
+    assert.equal(labels.length, 1, 'env 存在时只有一条 local term');
+
+    delete process.env.FMK_NEUTRALITY_TERMS;
+    const merged = loadExtraNeutralityTerms();
+    assert.ok(merged.includes('machine-only-term'), 'env 缺省时应读取本机清单: ' + JSON.stringify(merged));
+  } finally {
+    if (savedEnv === undefined) delete process.env.FMK_NEUTRALITY_TERMS;
+    else process.env.FMK_NEUTRALITY_TERMS = savedEnv;
+    if (savedHome === undefined) delete process.env.FMK_NEUTRALITY_HOME;
+    else process.env.FMK_NEUTRALITY_HOME = savedHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('basename 与路径比较统一规范化（大小写、斜杠、realpath）', () => {
+  for (const name of [...TERMS_FILE_BASENAMES]) {
+    assert.equal(isTermsFilePath(name), true, name + ' 必须被识别');
+    assert.equal(isTermsFilePath(name.toUpperCase()), true, name.toUpperCase() + ' 必须被识别');
+    assert.equal(isTermsFilePath('deep/dir/' + name), true, '嵌套路径必须被识别');
+    assert.equal(isTermsFilePath('.\\deep\\' + name), true, 'Windows 反斜杠路径必须被识别');
+    assert.equal(isTermsFilePath('./' + name), true, './ 前缀必须被识别');
+  }
+  assert.equal(isTermsFilePath('src/neutrality-terms.json.bak'), false, '不同文件名不得误判');
+  assert.equal(isTermsFilePath(''), false);
+
+  assert.equal(normalizeRelPath('.\\a\\b\\'), 'a/b');
+  assert.equal(normalizeRelPath('./a//b'), 'a/b');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmk-realpath-'));
+  try {
+    const real = path.join(dir, 'real');
+    fs.mkdirSync(real, { recursive: true });
+    const link = path.join(dir, 'link');
+    fs.symlinkSync(real, link, 'dir');
+    assert.equal(isInsideOrEqual(link, real), true, 'symlink 必须被 realpath 归一');
+    assert.equal(isInsideOrEqual(path.join(link, 'child'), real), true);
+    assert.equal(isInsideOrEqual(real, path.join(real, 'child')), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

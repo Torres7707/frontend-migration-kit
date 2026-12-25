@@ -3387,6 +3387,8 @@ function cmdUnblockPlan(flags) {
 
 function cmdRestorePatch(modName, flags = {}) {
   requireModule(modName);
+  // 提交拦截层：恢复补丁或复制未跟踪备份前先跑同一守卫，命中即拒绝（fail-closed）
+  assertNoNeutralityTermsInGit(CWD);
   const patchAbs = path.join(QUARANTINE_DIR, `${modName}.patch`);
   const backupRoot = path.join(QUARANTINE_DIR, `${modName}-untracked`);
   let restoredSomething = false;
@@ -3447,6 +3449,8 @@ function cmdRestorePatch(modName, flags = {}) {
   }
 
   if (fs.existsSync(backupRoot)) {
+    // 复制未跟踪备份会直接落进工作区，复制前再跑一次同一守卫
+    assertNoNeutralityTermsInGit(CWD);
     fs.cpSync(backupRoot, CWD, { recursive: true });
     console.log(`✅ 已恢复新增未跟踪文件: .parity/quarantine/${modName}-untracked/`);
     restoredSomething = true;

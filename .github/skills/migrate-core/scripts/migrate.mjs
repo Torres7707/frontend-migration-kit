@@ -37,7 +37,9 @@ import {
 import {
   generateLocalNeutralityTerms,
   reportNeutralityTermsGeneration,
-  assertNoNeutralityTermsInGit
+  assertNoNeutralityTermsInGit,
+  assertNeutralityHomeOutsideGitWorktrees,
+  getNeutralityHome
 } from './lib/neutrality-terms.mjs';
 import { probeExemplar } from './lib/exemplar-prober.mjs';
 import { probeLegacy } from './lib/legacy-prober.mjs';
@@ -349,9 +351,12 @@ function main() {
         throw makeCliError('用法: migrate.mjs probe-exemplar --dir <标杆新项目路径> [--extra <补充范本路径>] [--json]', 1);
       }
       const extraDirs = typeof flags.extra === 'string' ? flags.extra.split(',').map((s) => s.trim()).filter(Boolean) : [];
+      const projectDirs = [flags.dir, ...extraDirs].map((d) => path.resolve(CWD, d));
+      // 探测任何动作之前先判定：清单目录必须永远在所有 git 工作树之外，否则直接失败、绝不写入
+      assertNeutralityHomeOutsideGitWorktrees(getNeutralityHome(), projectDirs);
       const profile = probeExemplar({ primaryDir: flags.dir, extraDirs });
       const termsResult = generateLocalNeutralityTerms({
-        projectDirs: [flags.dir, ...extraDirs].map((d) => path.resolve(CWD, d)),
+        projectDirs,
         stacks: [profile.stack]
       });
       reportNeutralityTermsGeneration(termsResult, { quiet: Boolean(flags.json) });
@@ -364,9 +369,12 @@ function main() {
     }
     case 'probe-legacy': {
       const legacyDir = flags.dir || '../legacy-ref';
+      const projectDirs = [path.resolve(CWD, legacyDir)];
+      // 探测任何动作之前先判定：清单目录必须永远在所有 git 工作树之外，否则直接失败、绝不写入
+      assertNeutralityHomeOutsideGitWorktrees(getNeutralityHome(), projectDirs);
       const { profile } = probeLegacy({ legacyDir });
       const termsResult = generateLocalNeutralityTerms({
-        projectDirs: [path.resolve(CWD, legacyDir)],
+        projectDirs,
         stacks: [profile.stack]
       });
       reportNeutralityTermsGeneration(termsResult, { quiet: Boolean(flags.json) });

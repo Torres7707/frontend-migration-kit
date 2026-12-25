@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CWD, collectAllSourceFiles, tryGit } from './fs-git.mjs';
+import { fileURLToPath } from 'node:url';
+import { StringDecoder } from 'node:string_decoder';
+import { CWD, collectAllSourceFiles, execGit, tryGit } from './fs-git.mjs';
 
 /**
  * 本地「内部名称清单」：探测业务项目时自动识别可能属于内部专有的名称，
@@ -22,6 +24,14 @@ export const TERMS_FILE_BASENAMES = new Set([
   MACHINE_STATE_FILE
 ]);
 export const TERMS_BLOCK_MESSAGE = '清单文件不得提交，请从暂存区移除';
+
+// basename 与路径比较统一规范化：大小写不敏感文件系统一律按小写比较，
+// 分隔符统一为 posix，避免 Windows 反斜杠路径绕过 basename 检查。
+const TERMS_FILE_BASENAMES_LOWER = new Set([...TERMS_FILE_BASENAMES].map((n) => n.toLowerCase()));
+const CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin';
+
+// 工具仓库自身也必须纳入「清单目录不得落在任何 git 工作树内」的判定
+const TOOL_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..');
 
 // ---------------------------------------------------------------------------
 // 通用词排除表：明显通用的词不得进入清单（宁可多提示，但不制造噪声）
@@ -130,6 +140,152 @@ export function getMachineTermsPath(home = getNeutralityHome()) {
 
 export function getMachineStatePath(home = getNeutralityHome()) {
   return path.join(home, MACHINE_STATE_FILE);
+}
+
+// ---------------------------------------------------------------------------
+// 路径规范化与「永远在仓库之外」的强制判定
+// ---------------------------------------------------------------------------
+
+/**
+ * 解析真实路径（含 symlink）。目录尚未创建时，解析最近的存在祖先再拼回剩余段，
+ * 保证「symlink 指向仓库内」这类绕过同样被识别。
+ */
+export function resolveRealPath(target) {
+  const abs = path.resolve(target);
+  const rest = [];
+  let cur = abs;
+  for (let i = 0; i < 64; i++) {
+    try {
+      const real = fs.realpathSync(cur);
+      return rest.length ? path.join(real, ...rest.reverse()) : real;
+    } catch {
+      // 悬空 symlink（指向尚不存在的路径）：realpath 会失败，必须手动展开，
+      // 否则「symlink 指向仓库内」这类绕过会漏检。
+      try {
+        if (fs.lstatSync(cur).isSymbolicLink()) {
+          const linkTarget = fs.readlinkSync(cur);
+          cur = path.resolve(path.dirname(cur), linkTarget);
+          continue;
+        }
+      } catch {}
+      const parent = path.dirname(cur);
+      if (parent === cur) return abs;
+      rest.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+  return abs;
+}
+
+function normalizeForCompare(p) {
+  const s = String(p || '');
+  return CASE_INSENSITIVE_FS ? s.toLowerCase() : s;
+}
+
+/** child 是否等于 root 或位于 root 之内（比较前双方都做 realpath + 大小写规范化） */
+export function isInsideOrEqual(child, root) {
+  const c = normalizeForCompare(resolveRealPath(child));
+  const r = normalizeForCompare(resolveRealPath(root));
+  if (c === r) return true;
+  const rel = path.relative(r, c);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/** 统一规范化 git / 相对路径（Windows 反斜杠、./ 前缀、重复分隔符） */
+export function normalizeRelPath(relPath) {
+  const raw = String(relPath || '');
+  if (!raw) return '';
+  return raw
+    .replace(/\\/g, '/')
+    .replace(/^(?:\.\/)+/, '')
+    .replace(/\/{2,}/g, '/')
+    .replace(/\/$/, '');
+}
+
+/** 该路径的 basename 是否是三个清单文件名之一（大小写不敏感） */
+export function isTermsFilePath(relPath) {
+  const normalized = normalizeRelPath(relPath);
+  if (!normalized) return false;
+  const base = normalized.split('/').filter(Boolean).pop() || '';
+  return TERMS_FILE_BASENAMES_LOWER.has(base.toLowerCase());
+}
+
+function gitToplevel(dir) {
+  const res = execGit(['rev-parse', '--show-toplevel'], dir);
+  if (!res.ok) return null;
+  const out = res.stdout.trim();
+  return out || null;
+}
+
+function gitWorktreeRoots(dir) {
+  const res = execGit(['worktree', 'list', '--porcelain'], dir);
+  if (!res.ok) return [];
+  const roots = [];
+  for (const line of res.stdout.split(/\r?\n/)) {
+    const m = /^worktree\s+(.+)$/.exec(line.trim());
+    if (m) roots.push(m[1].trim());
+  }
+  return roots;
+}
+
+/**
+ * 不依赖 git 可执行文件的兜底判定：从目录向上找 .git（目录或 worktree 指针文件）。
+ * 与 git rev-parse 取并集，保证 git 不可用或报错时仍然不会把清单写进仓库。
+ */
+export function findGitWorktreeRootByWalk(startDir) {
+  let cur = resolveRealPath(startDir);
+  for (let i = 0; i < 64; i++) {
+    try {
+      const st = fs.lstatSync(path.join(cur, '.git'));
+      if (st.isDirectory() || st.isFile()) return cur;
+    } catch {}
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+  return null;
+}
+
+/** 收集候选目录所属仓库的全部工作树根（含 linked worktree） */
+export function collectGitWorktreeRoots(probeDirs = []) {
+  const roots = new Set();
+  for (const dir of [TOOL_REPO_ROOT, CWD, ...probeDirs]) {
+    if (!dir) continue;
+    const abs = path.resolve(dir);
+    if (!fs.existsSync(abs)) continue;
+    const top = gitToplevel(abs);
+    if (top) {
+      roots.add(resolveRealPath(top));
+      for (const wt of gitWorktreeRoots(abs)) roots.add(resolveRealPath(wt));
+    }
+    const walked = findGitWorktreeRootByWalk(abs);
+    if (walked) roots.add(resolveRealPath(walked));
+  }
+  return [...roots];
+}
+
+/**
+ * 生成前强制校验：清单目录（symlink 解析后的真实路径）一旦落在任何 git 工作树内
+ * （工具仓库、当前项目、每个被探测项目及其 worktree），直接失败，绝不写入。
+ */
+export function assertNeutralityHomeOutsideGitWorktrees(home, probeDirs = []) {
+  const homeReal = resolveRealPath(home);
+  for (const root of collectGitWorktreeRoots(probeDirs)) {
+    if (isInsideOrEqual(homeReal, root)) {
+      const err = new Error(
+        '内部名称清单目录位于 git 仓库工作树内（' +
+          homeReal +
+          ' 属于 ' +
+          root +
+          '），为保证清单永不上传，已拒绝生成。请把 ' +
+          NEUTRALITY_HOME_ENV +
+          ' 指向任何 git 仓库之外的目录。'
+      );
+      err.exitCode = 2;
+      throw err;
+    }
+  }
+  return homeReal;
 }
 
 // ---------------------------------------------------------------------------
@@ -289,23 +445,63 @@ function collectFromPackageJson(absDir, collector) {
   }
 }
 
-function collectFromNpmrc(absDir, collector) {
-  const npmrcPath = path.join(absDir, '.npmrc');
-  if (!fs.existsSync(npmrcPath)) return;
-  let text = '';
+const MAX_NPMRC_BYTES = 512 * 1024;
+// 凭据关键字：passw 前缀同时覆盖 passwd / password 等写法
+const NPMRC_CREDENTIAL_LINE_RE = /auth|token|passw|secret|cert|key/i;
+const NPMRC_REGISTRY_LINE_RE = /^\s*(?:@[^\s:=]+\s*:\s*)?registry\s*=\s*(\S+)\s*$/i;
+
+/**
+ * 按行流式读取文本文件：任何时刻内存里只有「当前这一行」，绝不把整份文件读进内存。
+ * 回调返回后该行即被丢弃，含凭据的行不会进入任何待处理文本或中间结构。
+ */
+export function forEachFileLine(filePath, onLine, maxBytes = MAX_NPMRC_BYTES) {
+  let fd;
   try {
-    text = fs.readFileSync(npmrcPath, 'utf8');
+    fd = fs.openSync(filePath, 'r');
   } catch {
     return;
   }
-  // 只取 registry 主机行；任何含鉴权关键字的行一律跳过，绝不读取其值
-  for (const line of text.split(/\r?\n/)) {
-    if (/auth|token|password|passwd|secret|cert|key/i.test(line)) continue;
-    const m = /^\s*(?:@[^\s:=]+\s*:\s*)?registry\s*=\s*(\S+)\s*$/i.exec(line);
-    if (!m) continue;
+  const decoder = new StringDecoder('utf8');
+  const buf = Buffer.alloc(64 * 1024);
+  let pending = '';
+  let total = 0;
+  try {
+    for (;;) {
+      const bytes = fs.readSync(fd, buf, 0, buf.length, null);
+      if (bytes <= 0) break;
+      total += bytes;
+      pending += decoder.write(buf.subarray(0, bytes));
+      let idx;
+      while ((idx = pending.indexOf('\n')) !== -1) {
+        const line = pending.slice(0, idx);
+        pending = pending.slice(idx + 1);
+        onLine(line);
+      }
+      if (total >= maxBytes) break;
+    }
+    pending += decoder.end();
+    if (pending) onLine(pending);
+  } catch {
+    // 读取失败按「无候选」处理（探测对被探测项目严格只读）
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {}
+  }
+}
+
+function collectFromNpmrc(absDir, collector) {
+  const npmrcPath = path.join(absDir, '.npmrc');
+  if (!fs.existsSync(npmrcPath)) return;
+  // 只按行流式读取：含 auth/token/passw/secret/cert/key 的行整行立即丢弃，
+  // 绝不读取其值，也绝不把整份 .npmrc 读进内存。
+  forEachFileLine(npmrcPath, (line) => {
+    if (NPMRC_CREDENTIAL_LINE_RE.test(line)) return;
+    const m = NPMRC_REGISTRY_LINE_RE.exec(line);
+    if (!m) return;
     const parsed = parseRemoteLike(m[1]);
     if (parsed.host) collector.addHost(parsed.host, 'npmrc-registry');
-  }
+  });
 }
 
 function collectFromGitRemotes(absDir, collector) {
@@ -412,11 +608,27 @@ export function readMachineTerms(home = getNeutralityHome()) {
   return parseTermsArray(fs.readFileSync(termsPath, 'utf8'), '本机内部名称清单');
 }
 
+/**
+ * 读取自动候选状态文件。与主清单一致：损坏即失败并保留原文件，绝不静默当成空状态，
+ * 否则使用者手动删除的自动条目会在下次探测时复活。
+ */
 function readMachineState(statePath) {
   if (!fs.existsSync(statePath)) return { autoTerms: [] };
-  const parsed = readJsonSafe(statePath);
+  const raw = fs.readFileSync(statePath, 'utf8');
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      '本机内部名称清单状态文件不是合法 JSON（已保留原文件，未覆盖）：' + statePath + '：' + err.message
+    );
+  }
   if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.autoTerms)) {
-    return { autoTerms: [] };
+    throw new Error(
+      '本机内部名称清单状态文件格式错误（已保留原文件，未覆盖）：' +
+        statePath +
+        '：顶层必须是 { "autoTerms": [...] }'
+    );
   }
   return {
     autoTerms: parsed.autoTerms
@@ -432,7 +644,13 @@ function writeJsonAtomic(filePath, data) {
   fs.renameSync(tmp, filePath);
 }
 
-export function mergeMachineTerms({ candidates = [], home = getNeutralityHome() } = {}) {
+export function mergeMachineTerms({
+  candidates = [],
+  home = getNeutralityHome(),
+  repoProbeDirs = []
+} = {}) {
+  // 写入前强制校验：清单目录（含 symlink 真实路径）绝不能落在任何 git 工作树内
+  assertNeutralityHomeOutsideGitWorktrees(home, repoProbeDirs);
   const termsPath = getMachineTermsPath(home);
   const statePath = getMachineStatePath(home);
   const firstRun = !fs.existsSync(termsPath);
@@ -480,6 +698,17 @@ export function mergeMachineTerms({ candidates = [], home = getNeutralityHome() 
 //   2a) .git/info/exclude：本地排除，任何 git add -A 都拿不到，且不会弄脏工作区；
 //   2b) 仓库根 .gitignore：仅当仓库内确实存在清单文件时才补规则（避免无谓改写用户仓库）。
 // ---------------------------------------------------------------------------
+function appendMissingIgnoreLines(target, content, names) {
+  const existing = new Set(content.split(/\r?\n/).map((line) => line.trim()));
+  const missing = names.filter(
+    (name) => !existing.has(name) && !existing.has('/' + name)
+  );
+  if (missing.length === 0) return false;
+  const needsNewline = content.length > 0 && !content.endsWith('\n');
+  fs.appendFileSync(target, (needsNewline ? '\n' : '') + missing.join('\n') + '\n', 'utf8');
+  return true;
+}
+
 export function ensureTermsGitExclude(cwd = CWD) {
   const gitDirRaw = tryGit(['rev-parse', '--git-dir'], cwd);
   if (!gitDirRaw) return { changed: false, path: null };
@@ -493,12 +722,10 @@ export function ensureTermsGitExclude(cwd = CWD) {
       content = '';
     }
   }
-  const already = content.split(/\r?\n/).some((line) => line.trim() === NEUTRALITY_TERMS_FILE);
-  if (already) return { changed: false, path: target };
+  // 三个清单文件名全部覆盖：.neutrality-terms.local.json / neutrality-terms.json / neutrality-terms.state.json
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  const needsNewline = content.length > 0 && !content.endsWith('\n');
-  fs.appendFileSync(target, (needsNewline ? '\n' : '') + NEUTRALITY_TERMS_FILE + '\n', 'utf8');
-  return { changed: true, path: target };
+  const changed = appendMissingIgnoreLines(target, content, [...TERMS_FILE_BASENAMES]);
+  return { changed, path: target };
 }
 
 export function ensureTermsGitignoreRule(cwd = CWD) {
@@ -511,64 +738,112 @@ export function ensureTermsGitignoreRule(cwd = CWD) {
       content = '';
     }
   }
-  const already = content.split(/\r?\n/).some((line) => {
-    const t = line.trim();
-    return t === NEUTRALITY_TERMS_FILE || t === '/' + NEUTRALITY_TERMS_FILE;
-  });
-  if (already) return { changed: false, path: target };
-
-  const needsNewline = content.length > 0 && !content.endsWith('\n');
-  fs.appendFileSync(target, (needsNewline ? '\n' : '') + NEUTRALITY_TERMS_FILE + '\n', 'utf8');
-  return { changed: true, path: target };
+  const changed = appendMissingIgnoreLines(target, content, [...TERMS_FILE_BASENAMES]);
+  return { changed, path: target };
 }
 
 // ---------------------------------------------------------------------------
 // 防护层 3：提交拦截守卫（暂存区 + 工作区 + 已跟踪）
 // ---------------------------------------------------------------------------
-function gitLines(gitArgs, cwd) {
-  const out = tryGit(gitArgs, cwd);
-  if (!out) return [];
-  return out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+function gitFailClosedError(gitArgs, res) {
+  const err = new Error(
+    '提交守卫无法确认清单文件状态（git ' +
+      gitArgs.join(' ') +
+      ' 执行失败，exit=' +
+      res.status +
+      '）：' +
+      (res.stderr || res.stdout || 'unknown error') +
+      '。守卫按失败处理并拒绝继续，请先修复 git 环境后重试。'
+  );
+  err.exitCode = 3;
+  return err;
 }
 
-function parsePorcelainPath(line) {
-  if (line.length < 4) return null;
-  const filePart = line.slice(3);
-  const arrow = filePart.indexOf(' -> ');
-  return arrow === -1 ? filePart.trim() : filePart.slice(arrow + 4).trim();
+/**
+ * 读取 git 输出并按 NUL 分隔。fail-closed：git 调用失败一律抛错（非零退出），
+ * 绝不能把「git 失败」当成「确实没有清单文件」。
+ */
+function gitNulRecords(gitArgs, cwd) {
+  const res = execGit([...gitArgs, '-z'], cwd);
+  if (!res.ok) throw gitFailClosedError(gitArgs, res);
+  return res.stdout.split('\0').filter((s) => s.length > 0);
+}
+
+/** git status --porcelain -z 的路径解析：NUL 分隔，无引号转义，重命名给出新旧两条路径 */
+function parsePorcelainZRecords(records) {
+  const out = [];
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    if (rec.length < 4) continue;
+    const status = rec.slice(0, 2);
+    const rel = rec.slice(3);
+    if (!rel) continue;
+    out.push(rel);
+    // 出现 R/C 时，下一条 NUL 记录是重命名/复制的来源路径
+    if (status[0] === 'R' || status[0] === 'C' || status[1] === 'R' || status[1] === 'C') {
+      const orig = records[++i];
+      if (orig) out.push(orig);
+    }
+  }
+  return out;
+}
+
+/**
+ * git diff --cached --name-status -z 的路径解析：status\0path[\0origPath]。
+ * 严格按位置解析（状态码总是位于每组开头），避免文件名本身形如状态码时被误判。
+ */
+function parseNameStatusZRecords(records) {
+  const out = [];
+  let i = 0;
+  while (i < records.length) {
+    const status = records[i++];
+    const rel = records[i++];
+    if (rel) out.push(rel);
+    if (typeof status === 'string' && (status[0] === 'R' || status[0] === 'C')) {
+      const orig = records[i++];
+      if (orig) out.push(orig);
+    }
+  }
+  return out;
 }
 
 function isInsideDir(absPath, dir) {
-  const rel = path.relative(dir, absPath);
+  const rel = path.relative(resolveRealPath(dir), resolveRealPath(absPath));
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
 export function findNeutralityTermsLeaks(cwd = CWD) {
   const home = getNeutralityHome();
-  const machinePaths = new Set([getMachineTermsPath(home), getMachineStatePath(home)]);
+  const machinePaths = new Set(
+    [getMachineTermsPath(home), getMachineStatePath(home)].map((p) => normalizeForCompare(resolveRealPath(p)))
+  );
   const leaks = [];
   const seen = new Set();
 
-  const push = (relPath, where) => {
+  const push = (rawPath, where) => {
+    const relPath = normalizeRelPath(rawPath);
     if (!relPath) return;
     const key = where + '|' + relPath;
     if (seen.has(key)) return;
     seen.add(key);
-    const base = path.basename(relPath);
     const abs = path.resolve(cwd, relPath);
     let reason = null;
-    if (TERMS_FILE_BASENAMES.has(base)) reason = 'terms-file';
-    else if (machinePaths.has(abs) || isInsideDir(abs, home)) reason = 'machine-terms-path';
+    // 三个清单文件名全部覆盖，且 basename 比较已做大小写 / 分隔符规范化
+    if (isTermsFilePath(relPath)) reason = 'terms-file';
+    else if (machinePaths.has(normalizeForCompare(resolveRealPath(abs))) || isInsideDir(abs, home)) {
+      reason = 'machine-terms-path';
+    }
     if (reason) leaks.push({ path: relPath, where, reason });
   };
 
-  for (const p of gitLines(['ls-files'], cwd)) push(p, 'tracked');
-  for (const p of gitLines(['diff', '--cached', '--name-only'], cwd)) push(p, 'staged');
+  for (const p of gitNulRecords(['ls-files'], cwd)) push(p, 'tracked');
+  for (const p of parseNameStatusZRecords(gitNulRecords(['diff', '--cached', '--name-status'], cwd))) {
+    push(p, 'staged');
+  }
   // 工作区中「未被忽略」的清单文件（可被 git add -A 误拾取）同样拦截；
   // 已被忽略规则覆盖的清单文件不会进入 git，因此不阻塞门禁（防护层 2 的目的）。
-  for (const line of gitLines(['status', '--porcelain', '-uall'], cwd)) {
-    const rel = parsePorcelainPath(line);
-    if (rel) push(rel, 'worktree');
+  for (const rel of parsePorcelainZRecords(gitNulRecords(['status', '--porcelain', '-uall'], cwd))) {
+    push(rel, 'worktree');
   }
   return leaks;
 }
@@ -588,8 +863,15 @@ export function assertNoNeutralityTermsInGit(cwd = CWD) {
 // ---------------------------------------------------------------------------
 export function generateLocalNeutralityTerms({ projectDirs = [], stacks = [], cwd = CWD } = {}) {
   const home = getNeutralityHome();
+  // 先判定再做任何事：清单目录一旦落在任何 git 工作树内（含 symlink 解析后的真实路径），
+  // 立即失败并给出中文提示，绝不创建目录、绝不写入任何文件。
+  assertNeutralityHomeOutsideGitWorktrees(home, projectDirs);
   const candidates = collectInternalNameCandidates({ projectDirs, stacks });
-  const merged = mergeMachineTerms({ candidates: candidates.map((c) => c.term), home });
+  const merged = mergeMachineTerms({
+    candidates: candidates.map((c) => c.term),
+    home,
+    repoProbeDirs: projectDirs
+  });
   const exclude = ensureTermsGitExclude(cwd);
   // 只有仓库里真的存在清单文件时才补根 .gitignore，避免探测无谓弄脏用户工作区
   const localTermsInRepo = [...TERMS_FILE_BASENAMES].some((base) =>
