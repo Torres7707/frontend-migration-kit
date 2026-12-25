@@ -634,7 +634,7 @@ test('docs align preflight, exit codes, stack coverage, dirty-check, and allowed
   assert.match(preflightSkill, /Vue 3/);
   assert.match(preflightSkill, /Open-WC/);
   assert.match(preflightSkill, /--stack react\|vue\|openwc\|all/);
-  for (const code of ['`0`', '`2`', '`3`', '`4`', '`5`']) {
+  for (const code of ['`0`', '`1`', '`2`', '`3`', '`4`', '`5`']) {
     assert.ok(preflightSkill.includes(code), `parity-preflight/SKILL.md missing exit code ${code}`);
   }
   assert.match(preflightSkill, /\.github\/skills\/parity-preflight\/references\/preflight-e2e-fix\.md/);
@@ -646,6 +646,7 @@ test('docs align preflight, exit codes, stack coverage, dirty-check, and allowed
   assert.match(preflightPrompt, /Vue 3/);
   assert.match(preflightPrompt, /Open-WC/);
   assert.match(preflightPrompt, /--stack/);
+  assert.ok(preflightPrompt.includes('0/1/2/3/4/5'), 'parity-preflight.prompt.md should list exit codes 0/1/2/3/4/5');
 });
 
 test('docs remove --passWithNoTests, include @web/test-runner, and forbid same-session judge fallback', () => {
@@ -692,7 +693,11 @@ test('docs cover bootstrap, audit/recheck, reuse, adapters, execute, map, fix, a
   assert.match(bootstrap, /npm install/);
   assert.match(bootstrap, /PARITY_TS_PATH/);
   assert.match(bootstrap, /## Inherited Exemplar Conventions/);
-  assert.match(bootstrap, /六条红线/);
+  assert.match(bootstrap, /## 七条红线/);
+  const copilotInstructions = readRepoFile('.github/copilot-instructions.md');
+  assert.match(copilotInstructions, /^## 七条红线$/m);
+  const redlineSection = copilotInstructions.split(/^## 七条红线$/m)[1].split(/^## /m)[0];
+  assert.equal((redlineSection.match(/^\d+\.\s+\*\*/gm) || []).length, 7, 'copilot-instructions.md should have 7 numbered redline items');
 
   const audit = readRepoFile('.github/skills/migration-parity/references/worker-audit.md');
   assert.match(audit, /FIXED/);
@@ -731,6 +736,9 @@ test('docs cover bootstrap, audit/recheck, reuse, adapters, execute, map, fix, a
   assert.match(execSkill, /migrate\.mjs block-module/);
   assert.match(execSkill, /migrate\.mjs bootstrap-fail/);
   assert.match(execSkill, /BOOTSTRAP_BLOCKED/);
+  assert.match(execSkill, /1\/2/, 'migrate-execute/SKILL.md should describe first bootstrap-fail as (1/2)');
+  assert.match(execSkill, /第 2 次/, 'migrate-execute/SKILL.md should describe 2nd consecutive bootstrap-fail');
+  assert.match(execSkill, /PENDING/, 'migrate-execute/SKILL.md should note bootstrapStatus stays PENDING after 1st failure');
   assert.match(execSkill, /DEPENDENCY_BLOCKED/);
   assert.match(execSkill, /RETRY_LATER/);
   assert.doesNotMatch(execSkill, /parity\.mjs audit` → `worker-audit/);
@@ -760,6 +768,17 @@ test('docs cover bootstrap, audit/recheck, reuse, adapters, execute, map, fix, a
 
   const parityAutoPrompt = readRepoFile('.github/prompts/parity-auto.prompt.md');
   assert.match(parityAutoPrompt, /上下文|context/);
+  const paritySkill = readRepoFile('.github/skills/migration-parity/SKILL.md');
+  for (const [label, txt] of [['parity-auto.prompt.md', parityAutoPrompt], ['migration-parity/SKILL.md', paritySkill]]) {
+    assert.match(txt, /modules-map\.md/, `${label} should mention modules-map.md auto-adopt`);
+    assert.match(txt, /adopt/, `${label} should cover parity.mjs adopt`);
+    assert.match(txt, /--round1-fixed/, `${label} should cover --round1-fixed`);
+    assert.doesNotMatch(
+      txt,
+      /先运行 `node \.github\/skills\/migrate-core\/scripts\/parity\.mjs init --round1-fixed` 无缝收编/,
+      `${label} should not unconditionally run init --round1-fixed`
+    );
+  }
   assert.match(readRepoFile('.github/skills/parity-preflight/references/preflight-runtime.md'), /\.parity\/allowed-diffs\.md/);
   assert.match(readRepoFile('.github/skills/parity-preflight/references/preflight-runtime.md'), /parity\.mjs recheck/);
 });

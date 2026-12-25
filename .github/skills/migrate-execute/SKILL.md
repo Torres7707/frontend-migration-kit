@@ -28,11 +28,11 @@ node .github/skills/migrate-core/scripts/migrate.mjs wave-next --json
 按返回 `action` 分发：
 - **`RUN_PROBE_EXEMPLAR` / `RUN_PROBE_LEGACY` / `RUN_PLAN`**：停止并提示先补齐对应前置命令。
 - **`DIRTY_WORKSPACE_ALERT`**：立即停止并向用户列出 `dirtyFiles`。
-- **`BOOTSTRAP_BLOCKED`**：底座构建已登记阻塞（如 `bootstrap-fail`），立即停止循环并向用户汇报阻塞原因，修复后重新执行底座步骤与 `migrate.mjs bootstrap-done`。
+- **`BOOTSTRAP_BLOCKED`**：底座构建连续失败达到熔断阈值（第 2 次 `bootstrap-fail` 将 `bootstrapStatus` 置为 `BLOCKED`）后触发，立即停止循环并向用户汇报阻塞原因，修复后重新执行底座步骤与 `migrate.mjs bootstrap-done`。
 - **`DEPENDENCY_BLOCKED`**：当前模块的上游依赖处于未完成/阻塞状态，跳过并在汇报中列出依赖链阻塞原因（严禁无视依赖强行迁移）。
 - **`RUN_BOOTSTRAP`**：派发独立子代理严格按 `.github/skills/migrate-execute/references/worker-bootstrap.md` 搭好全绿最小新底座（含 `npm install` 与按合并规则继承标杆 `stack.existingAiAssets`）：
   - 全绿提交后调用 `node .github/skills/migrate-core/scripts/migrate.mjs bootstrap-done`；
-  - 若底座自身因环境/依赖/编译阻塞失败，调用 `node .github/skills/migrate-core/scripts/migrate.mjs bootstrap-fail --reason '<具体报错>'` 登记为 `BOOTSTRAP_BLOCKED` 并停机汇报。
+  - 若底座自身因环境/依赖/编译阻塞失败，调用 `node .github/skills/migrate-core/scripts/migrate.mjs bootstrap-fail --reason '<具体报错>'` 登记失败（采用两段式熔断而非单次立即阻塞）：第 1 次记录 `(1/2)` 且保持 `bootstrapStatus` 为 `PENDING`（允许重试 1 次，再次 `wave-next` 仍返回 `RUN_BOOTSTRAP`）；连续第 2 次调用才设置 `bootstrapStatus = 'BLOCKED'`，此后 `wave-next` 返回 `BOOTSTRAP_BLOCKED`，此时停止循环并停机汇报。
 - **`RUN_MIGRATE_MODULE`**：
   1. 若 `module.codemodEligible === true`，先跑 `node .github/skills/migrate-core/scripts/migrate.mjs codemod <module.name>`；
   2. 派发独立子代理严格按 `.github/skills/migrate-execute/references/worker-migrate.md` 执行（传入 `module`、`exemplarGoldenSnippets`、`adapterReferences`、`recentCommitSubjects`）；

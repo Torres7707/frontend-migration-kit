@@ -24,10 +24,17 @@ description: 全自动老前端重构双分支行为对账、1:1 修复、新分
 ## 全自动调度循环
 
 ### 第 1 步：初始化与自动收编（若 `.parity/config.json` 不存在或用户要求收编第一轮成果）
-在终端运行：
+按场景选择对应命令（普通 `init` 在重复执行时按 `{ ...detected, ...existingConfig }` 合并保留已有配置键，仅显式 `--legacy`/`--new`/`--since` 覆盖；收编后所有非 `VERIFIED` 模块后续仍须经独立裁判 `recheck` + `run-tests` 回执才可 `mark-verified`，未在 `.parity/allowed-diffs.md` 登记的 `ALLOWED_DIFF` 一律拒绝入账）：
 ```bash
-# 若项目已有第一轮跑完并修复过的 *-diagnosis.md / modules-map.md，加 --round1-fixed 直接转入极速二轮复审与漏网文件补齐
+# 1) 普通初始化：首次初始化或需补齐配置时使用；只要存在 .parity/modules-map.md 就会自动执行 adopt 收编模块映射与 *-diagnosis.md，
+#    非 VERIFIED 模块若诊断含 FIXED 或无未修复 MISSING/EXTRA 且无被拒 ALLOWED_DIFF 则标 FIXED，否则标 AUDITED
+node .github/skills/migrate-core/scripts/parity.mjs init
+
+# 2) 已确认第一轮疑点均已在代码中修复：加 --round1-fixed 将所有收编的非 VERIFIED 模块直接标为 FIXED，进入独立裁判 recheck
 node .github/skills/migrate-core/scripts/parity.mjs init --round1-fixed
+
+# 3) 单独收编：.parity/config.json 已存在，或不存在 modules-map.md 而只有 *-diagnosis.md 需要收编时直接运行 adopt（同样可加 --round1-fixed）
+node .github/skills/migrate-core/scripts/parity.mjs adopt [--round1-fixed]
 ```
 
 ### 第 2 步：状态机驱动循环（直至 `ALL_DONE`）
