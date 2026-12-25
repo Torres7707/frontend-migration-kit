@@ -2,7 +2,7 @@
 
 本项目使用 `frontend-migration-kit`（`.github/skills/migrate-core/`），遵循核心公式：**`目标新项目 = 架构与写法(标杆新项目) × 100% 业务逻辑(老项目)`**。
 
-## 六条红线
+## 七条红线
 1. **只读保护**：`../legacy-ref/**`、标杆新项目目录、`.parity/golden/**`、`.parity/har/**`、`../parity-e2e/.parity/golden/**`、`../parity-e2e/.parity/har/**` 严格只读；严禁读取、修改或记录任何 `.env*`、`.parity/auth*.json`、`../parity-e2e/.parity/auth*.json` 明文密钥、会话凭据或密码。
 2. **架构跟标杆，行为跟老项目**：代码风格、基类继承、私有组件标签、状态/HTTP 封装与单测写法严格遵循 `.migrate/exemplar-profile.json` 与标杆 Golden 样板；除非登记在 `.parity/allowed-diffs.md`，所有条件分支、默认值、接口 URL/query/body 字段和提示文案必须 1:1 还原老项目，**严禁质疑老代码是否为历史 Bug**。
 3. **波次与门禁驱动**：前置探测、蓝图与迁移通过 `node .github/skills/migrate-core/scripts/migrate.mjs` 驱动；行为对账、修复、复审、清障与黑盒终检通过 `node .github/skills/migrate-core/scripts/parity.mjs` 驱动，强制通过「老文件 100% 归属」「疑点 ID 100% 核销」「独立裁判 `recheck` 交叉复审（严禁修复者在同一会话/上下文自审冒充独立裁判）」。

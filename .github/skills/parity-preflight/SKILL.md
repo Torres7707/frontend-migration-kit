@@ -50,10 +50,11 @@ node .github/skills/migrate-core/scripts/parity.mjs preflight [--stack react|vue
    node .github/skills/migrate-core/scripts/parity.mjs e2e-run
    ```
 4. **按退出码自动闭环**：
-   - **退出码 `0`**：黑盒双端对拍通过 / 金标准录制完成！进入步骤 5。
-   - **退出码 `2`**：`verify` 阶段检出双端行为差异！读取 `.parity/e2e-report.md`，派发修复子代理并严格遵循 `.github/skills/parity-preflight/references/preflight-e2e-fix.md`（以 `../legacy-ref` 为唯一基准修复 + 核查 `.parity/allowed-diffs.md` + 定向单测 + 规范提交 + 受影响模块定向 `parity.mjs recheck <模块名>`；若返回 `STATUS: AUTH_BLOCKED` 立即熔断停机），然后重跑 `node .github/skills/migrate-core/scripts/parity.mjs e2e-run --mode verify`（最多自动修复 2 轮）。
-   - **退出码 `3`**：`record` 金标准录制失败！检查老端服务健康状态、路由可达性与用例定位器，修复后重跑 `parity.mjs e2e-run --mode record`。
-   - **退出码 `4`**：老/新本地服务未能自动启动（如老项目需要特定旧版 Node），用 1 行提示用户手动启动对应端口服务后回复继续，随后重新运行 `parity.mjs e2e-run`。
+   - **退出码 `0`**：`PASSED` / `RECORDED` / `--mode auth` 采集成功（黑盒双端对拍通过 / 金标准录制完成）！进入步骤 5。
+   - **退出码 `1`**：CLI 参数 / 安装 / 未分类错误！常见原因：非法 `--mode`（仅支持 `all|auth|record|verify`）、未知参数或布尔参数赋值/参数缺值、缺少 E2E 用例模板、`../parity-e2e` 自动安装 `@playwright/test` 失败，或其他未显式指定 `exitCode` 的异常。处置：阅读报错修正参数、补齐用例模板或排查网络/依赖安装后重跑，**不要**派发 `preflight-e2e-fix.md`。
+   - **退出码 `2`**：分两类——(a) **运行前安全/参数门禁拒绝**（`--dir .`、仓库内 `--dir` 未加 `--allow-inside-repo`、目标目录已有非对拍 `package.json`、`--old-cmd`/`--new-cmd` 为空或含 shell 元字符/未闭合引号、非法/非 http/非回环 URL 未加 `--allow-remote-url`）：按报错修正目录、命令或 URL 参数后重跑，**不要**派发修复子代理；(b) **`VERIFY_FAILED`**（`verify` 阶段检出双端行为差异）：读取 `.parity/e2e-report.md`，**仅在此情况**派发修复子代理并严格遵循 `.github/skills/parity-preflight/references/preflight-e2e-fix.md`（以 `../legacy-ref` 为唯一基准修复 + 核查 `.parity/allowed-diffs.md` + 定向单测 + 规范提交 + 受影响模块定向 `parity.mjs recheck <模块名>`；若返回 `STATUS: AUTH_BLOCKED` 立即熔断停机），然后重跑 `node .github/skills/migrate-core/scripts/parity.mjs e2e-run --mode verify`（最多自动修复 2 轮）。
+   - **退出码 `3`**：`RECORD_FAILED` 录制失败，或 `verify` 前 golden 清单/新鲜度门禁未通过（`manifest.json` 缺失/损坏、`schemaVersion` 无效，或 `legacyHead` 缺失/过期且未加 `--allow-stale-golden`）！检查老端服务健康状态、路由可达性、用例定位器与 golden 清单，必要时重跑 `parity.mjs e2e-run --mode record` 更新金标准（或确认老分支 HEAD 变更后处理 `--allow-stale-golden`），修复后重跑 `parity.mjs e2e-run`。
+   - **退出码 `4`**：`SERVER_FAILED`——老/新本地服务未能启动或未就绪（端口被占未加 `--reuse-running`/`--no-autostart`、启动命令缺失、spawn 失败/超时、返回 404/500 等）！排查端口占用或启动命令（如老项目需要特定旧版 Node），用 1 行提示用户手动启动对应端口服务后回复继续，随后带 `--reuse-running` 重新运行 `parity.mjs e2e-run --reuse-running`。
    - **退出码 `5`**：鉴权登录态采集失败或已过期！停止循环并提示用户重新完成登录鉴权（必要时检查 `.parity/project-rules.json` 的 `authRoutePatterns` 或重跑 `parity.mjs e2e-run --mode auth`）。
 
 ### 步骤 5：复扫收官并输出终检战报

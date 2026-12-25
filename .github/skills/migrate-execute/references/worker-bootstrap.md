@@ -9,7 +9,7 @@
    - **安装项目依赖**：在目标新项目运行 `npm install`（或标杆对应的包管理器安装命令），确保 `typescript` 等开发依赖已就绪；若 AST 校验时 `typescript` 位于其他位置，提醒通过 `PARITY_TS_PATH` 环境变量指定（严禁将个人路径写入仓库文件）。
    - **安全合并标杆 AI 资产（`stack.existingAiAssets`）**：
      - 若标杆包含自有 `.github/skills/*`，在不覆盖 `frontend-migration-kit` 核心技能的前提下同步引入；
-     - 若标杆包含 `.github/copilot-instructions.md`，**严禁整文件覆盖本套件的六条红线（`## 六条红线`）**！仅将其约定追加至现有 `.github/copilot-instructions.md` 末尾的 `## Inherited Exemplar Conventions` 小节下。
+     - 若标杆包含 `.github/copilot-instructions.md`，**严禁整文件覆盖本套件的七条红线（`## 七条红线`）**！仅将其约定追加至现有 `.github/copilot-instructions.md` 末尾的 `## Inherited Exemplar Conventions` 小节下。
 2. 创建最小占位壳（入口 `index.html`/`src/main.*`、基础路由壳、鉴权/HTTP 初始化占位、1 个最小冒烟单测）。
 3. 门禁验证（必须全部通过，优先遵从 `config.typecheckCmd` / `exemplar.stack.typecheckCmd`）：
    - 类型检查：运行 `typecheckCmd`（如 `npx tsc --noEmit`，有 TS 时必须通过）；
@@ -25,7 +25,7 @@
      ```bash
      node .github/skills/migrate-core/scripts/migrate.mjs bootstrap-fail --reason '<具体报错>'
      ```
-     并返回 `STATUS: BLOCKED`。
+     脚本采用两段式熔断：第 1 次调用记录 `(1/2)` 并保持 `bootstrapStatus` 为 `PENDING`（下一次 `wave-next` 仍返回 `RUN_BOOTSTRAP`，允许重试 1 次）；连续第 2 次调用才将 `bootstrapStatus = 'BLOCKED'`（此后 `wave-next` 返回 `BOOTSTRAP_BLOCKED`）。本次子代理尝试返回 `STATUS: BLOCKED`。
 
 返回首行必须为 `STATUS: DONE`、`STATUS: BLOCKED` 或 `STATUS: AUTH_BLOCKED`。
 
