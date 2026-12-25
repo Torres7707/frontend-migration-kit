@@ -92,12 +92,28 @@ export function initTempGitRepo(files = {}, opts = {}) {
   };
 }
 
+// 测试子进程一律使用临时「内部名称清单」目录：既不读取也不写入使用者本机清单。
+let hermeticNeutralityHome = null;
+function getHermeticNeutralityHome() {
+  if (hermeticNeutralityHome) return hermeticNeutralityHome;
+  hermeticNeutralityHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fmk-neutrality-home-'));
+  process.on('exit', () => {
+    try {
+      fs.rmSync(hermeticNeutralityHome, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+  });
+  return hermeticNeutralityHome;
+}
+
 export function runCli(scriptRel, args = [], opts = {}) {
   const scriptAbs = path.isAbsolute(scriptRel) ? scriptRel : path.join(REPO_ROOT, scriptRel);
   const tsPath = resolveTypeScriptPath();
   const env = {
     ...process.env,
     ...(tsPath ? { PARITY_TS_PATH: tsPath } : {}),
+    FMK_NEUTRALITY_HOME: getHermeticNeutralityHome(),
     ...(opts.env || {})
   };
   const res = spawnSync(process.execPath, [scriptAbs, ...args], {

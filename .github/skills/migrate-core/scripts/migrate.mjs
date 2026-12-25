@@ -13,6 +13,7 @@
  *   wave-next [--json]
  *   start-migrate <module>
  *   mark-migrated <module> [--new-paths a,b]
+ *   guard-commit [--json]
  *   block-module <module> --reason '<text>'
  *   status
  *   report
@@ -33,6 +34,13 @@ import {
   getDirtyWorkspaceFiles,
   tryGit
 } from './lib/fs-git.mjs';
+import {
+  generateLocalNeutralityTerms,
+  reportNeutralityTermsGeneration,
+  assertNoNeutralityTermsInGit,
+  assertNeutralityHomeOutsideGitWorktrees,
+  getNeutralityHome
+} from './lib/neutrality-terms.mjs';
 import { probeExemplar } from './lib/exemplar-prober.mjs';
 import { probeLegacy } from './lib/legacy-prober.mjs';
 import { generateBlueprint } from './lib/blueprint.mjs';
@@ -343,7 +351,15 @@ function main() {
         throw makeCliError('用法: migrate.mjs probe-exemplar --dir <标杆新项目路径> [--extra <补充范本路径>] [--json]', 1);
       }
       const extraDirs = typeof flags.extra === 'string' ? flags.extra.split(',').map((s) => s.trim()).filter(Boolean) : [];
+      const projectDirs = [flags.dir, ...extraDirs].map((d) => path.resolve(CWD, d));
+      // 探测任何动作之前先判定：清单目录必须永远在所有 git 工作树之外，否则直接失败、绝不写入
+      assertNeutralityHomeOutsideGitWorktrees(getNeutralityHome(), projectDirs);
       const profile = probeExemplar({ primaryDir: flags.dir, extraDirs });
+      const termsResult = generateLocalNeutralityTerms({
+        projectDirs,
+        stacks: [profile.stack]
+      });
+      reportNeutralityTermsGeneration(termsResult, { quiet: Boolean(flags.json) });
       if (flags.json) console.log(JSON.stringify(profile, null, 2));
       else {
         console.log(`✅ 标杆新项目探测完成 -> .migrate/exemplar-profile.json & .migrate/exemplar-playbook.md`);
@@ -352,7 +368,16 @@ function main() {
       break;
     }
     case 'probe-legacy': {
-      const { profile } = probeLegacy({ legacyDir: flags.dir || '../legacy-ref' });
+      const legacyDir = flags.dir || '../legacy-ref';
+      const projectDirs = [path.resolve(CWD, legacyDir)];
+      // 探测任何动作之前先判定：清单目录必须永远在所有 git 工作树之外，否则直接失败、绝不写入
+      assertNeutralityHomeOutsideGitWorktrees(getNeutralityHome(), projectDirs);
+      const { profile } = probeLegacy({ legacyDir });
+      const termsResult = generateLocalNeutralityTerms({
+        projectDirs,
+        stacks: [profile.stack]
+      });
+      reportNeutralityTermsGeneration(termsResult, { quiet: Boolean(flags.json) });
       if (flags.json) console.log(JSON.stringify(profile, null, 2));
       else {
         console.log(`✅ 老项目探测与依赖 DAG 生成完成 -> .migrate/legacy-profile.json & .migrate/legacy-summary.md`);
@@ -370,6 +395,7 @@ function main() {
       break;
     }
     case 'bootstrap-done': {
+      assertNoNeutralityTermsInGit(CWD);
       const blueprint = readJson(BLUEPRINT_PATH, null);
       const exemplar = readJson(EXEMPLAR_PATH, null);
       if (!blueprint) {
@@ -441,6 +467,7 @@ function main() {
       break;
     }
     case 'wave-next': {
+      assertNoNeutralityTermsInGit(CWD);
       const next = computeWaveNext();
       if (flags.json) console.log(JSON.stringify(next, null, 2));
       else {
@@ -466,6 +493,7 @@ function main() {
       break;
     }
     case 'mark-migrated': {
+      assertNoNeutralityTermsInGit(CWD);
       if (!arg1) throw makeCliError('缺少 <module>', 1);
       const { blueprint, mod } = requireBlueprintModule(arg1);
       const dirty = getDirtyWorkspaceFiles();
@@ -485,6 +513,13 @@ function main() {
       syncParityBridge(blueprint, exemplar);
       appendJsonl(HISTORY_PATH, 'MODULE_MIGRATED', { module: arg1, wave: mod.wave, newPaths: mod.newPaths });
       console.log(`✅ [${arg1}] 已标记为 MIGRATED，并已同步至 .parity/modules.json，下一步进入 parity 校验！`);
+      break;
+    }
+    case 'guard-commit': {
+      // 提交前显式守卫：清单文件绝不入暂存区、绝不入工作区、绝不被跟踪
+      assertNoNeutralityTermsInGit(CWD);
+      if (flags.json) console.log(JSON.stringify({ ok: true, leaks: [] }, null, 2));
+      else console.log('✅ 提交前守卫通过：暂存区与工作区均未出现内部名称清单文件，可以安全提交。');
       break;
     }
     case 'status': {
@@ -508,7 +543,7 @@ function main() {
       break;
     }
     default:
-      console.log('用法: node .github/skills/migrate-core/scripts/migrate.mjs <probe-exemplar|probe-legacy|plan|bootstrap-done|bootstrap-fail|block-module|codemod|wave-next|start-migrate|mark-migrated|status|report>');
+      console.log('用法: node .github/skills/migrate-core/scripts/migrate.mjs <probe-exemplar|probe-legacy|plan|bootstrap-done|bootstrap-fail|block-module|codemod|wave-next|start-migrate|mark-migrated|guard-commit|status|report>');
       process.exit(cmd ? 1 : 0);
   }
 }

@@ -18,4 +18,5 @@ description: 只读探测已知标杆新项目（支持主标杆 + 补充范本�
    - HTTP 封装调用格式与全局错误拦截约定；
    - 认证/SSO/Token 的读取位置与 header 名称（不记录值）；
    - 表单/弹窗/表格等高频组件的标准用法与 `@web/test-runner` / `Vitest` / `Jest` 单测写法模板。
-4. 向用户汇报 4 行摘要：探测到的技术栈、自定义基类与标签前缀、可继承的 AI Skills 数量（`stack.existingAiAssets`）、Golden 样板数（`goldenSnippets` + `extraSnippets`），并提示下一步可发 `/migrate-probe-legacy`。
+4. 探测会顺带在**仓库之外**的本机目录生成/更新「内部名称清单」（默认 `<homedir>/.frontend-migration-kit/neutrality-terms.json`，可用 `FMK_NEUTRALITY_HOME` 覆盖）。清单条目只会打印到本机终端，**严禁**复制进任何提交、报告或日志；可随时手动增删该文件，再次探测只做并集。
+5. 向用户汇报 4 行摘要：探测到的技术栈、自定义基类与标签前缀、可继承的 AI Skills 数量（`stack.existingAiAssets`）、Golden 样板数（`goldenSnippets` + `extraSnippets`），并提示下一步可发 `/migrate-probe-legacy`。

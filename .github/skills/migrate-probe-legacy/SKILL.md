@@ -15,4 +15,5 @@ description: 只读探测待升级重构的老项目（React / Vue / Open-WC）�
    ```
 3. 审阅生成的 `.migrate/legacy-summary.md`（技术栈、文件/模块规模、Wave 0→4 分布、循环依赖、高频复用组件与鉴权信号）。
 4. **强烈推荐安全网（动刀前冻结老分支基准）**：若当前老项目本地可启动且用户同意，提醒可提前执行一次老分支 P0 黑盒金标准录制（`node .github/skills/migrate-core/scripts/parity.mjs e2e-run --mode record`），让后续迁完的页面当场就能对拍验证。
-5. 向用户输出精简摘要（规模、波次、循环依赖数、鉴权方式），并提示下一步发 `/migrate-plan`。
+5. 探测会顺带在**仓库之外**的本机目录生成/更新「内部名称清单」（默认 `<homedir>/.frontend-migration-kit/neutrality-terms.json`，可用 `FMK_NEUTRALITY_HOME` 覆盖）。清单条目只会打印到本机终端，**严禁**复制进任何提交、报告或日志；可随时手动增删该文件，再次探测只做并集。
+6. 向用户输出精简摘要（规模、波次、循环依赖数、鉴权方式），并提示下一步发 `/migrate-plan`。

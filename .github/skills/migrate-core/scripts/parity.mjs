@@ -57,6 +57,7 @@ import {
 import * as vueSfc from './lib/vue-sfc.mjs';
 import { extractOpenWcTemplateDecisions, extractOpenWcEffects, scanOpenWcPreflight } from './lib/openwc-ast.mjs';
 import { detectStack } from './lib/stack-detect.mjs';
+import { assertNoNeutralityTermsInGit } from './lib/neutrality-terms.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -2987,6 +2988,8 @@ function collectFilesRecursive(dirPath, rootDir = dirPath) {
 }
 
 function cmdQuarantine(modName, flags) {
+  // 提交拦截层：暂存/未跟踪处理前先确认没有任何内部名称清单文件进入 git
+  assertNoNeutralityTermsInGit(CWD);
   const mod = requireModule(modName);
   const reason = flags.reason || '连续门禁失败或物理硬阻塞';
   ensureDir(QUARANTINE_DIR);
@@ -3382,8 +3385,32 @@ function cmdUnblockPlan(flags) {
   console.log(`- 队列 3 [DEEP_LOGIC]: ${queues.DEEP_LOGIC.map((x) => x.name).join(', ') || '无'}`);
 }
 
+/**
+ * restore-patch 专用包装：守卫本身一字不改、绝不跳过，只在它拒绝时追加一句可操作指引。
+ * 正常流程下 cmdQuarantine 入口的守卫已挡住清单文件进入隔离备份；
+ * 只有历史或手动备份里已含清单文件时才会命中，此时拒绝仍是 fail-closed 的正确行为。
+ */
+function assertNoNeutralityTermsInGitWithRestoreHint() {
+  try {
+    return assertNoNeutralityTermsInGit(CWD);
+  } catch (err) {
+    // 只有「确实命中清单文件」这一种拒绝才追加备份目录指引；
+    // git 调用失败等 fail-closed 拒绝保持原样，不改写、不弱化。
+    if (!err?.leaks) throw err;
+    const hint =
+      '。可操作指引：若隔离备份目录 .parity/quarantine/<module>-untracked/ 里含有内部名称清单文件，' +
+      '请先把该清单文件从备份目录中移出（不要再放回工作区），再重新执行 restore-patch。';
+    const wrapped = new Error((err.message || String(err)) + hint);
+    wrapped.exitCode = err.exitCode;
+    wrapped.leaks = err.leaks;
+    throw wrapped;
+  }
+}
+
 function cmdRestorePatch(modName, flags = {}) {
   requireModule(modName);
+  // 提交拦截层：恢复补丁或复制未跟踪备份前先跑同一守卫，命中即拒绝（fail-closed）
+  assertNoNeutralityTermsInGitWithRestoreHint();
   const patchAbs = path.join(QUARANTINE_DIR, `${modName}.patch`);
   const backupRoot = path.join(QUARANTINE_DIR, `${modName}-untracked`);
   let restoredSomething = false;
@@ -3444,6 +3471,8 @@ function cmdRestorePatch(modName, flags = {}) {
   }
 
   if (fs.existsSync(backupRoot)) {
+    // 复制未跟踪备份会直接落进工作区，复制前再跑一次同一守卫
+    assertNoNeutralityTermsInGitWithRestoreHint();
     fs.cpSync(backupRoot, CWD, { recursive: true });
     console.log(`✅ 已恢复新增未跟踪文件: .parity/quarantine/${modName}-untracked/`);
     restoredSomething = true;
