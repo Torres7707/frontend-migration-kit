@@ -12,7 +12,45 @@ import {
 import { detectStack } from './stack-detect.mjs';
 import { buildDependencyGraph } from './dep-graph.mjs';
 
-function scanLegacySignals(absLegacy, srcRoot) {
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function loadConfiguredAuthRoutePatterns(explicitPatterns = []) {
+  const fromRules = [];
+  try {
+    const rulesPath = path.join(CWD, '.parity', 'project-rules.json');
+    if (fs.existsSync(rulesPath)) {
+      const parsed = JSON.parse(fs.readFileSync(rulesPath, 'utf8'));
+      if (Array.isArray(parsed?.authRoutePatterns)) {
+        fromRules.push(...parsed.authRoutePatterns);
+      }
+    }
+  } catch {
+    // Ignore unreadable or malformed optional rules file
+  }
+  const combined = [
+    ...fromRules,
+    ...(Array.isArray(explicitPatterns) ? explicitPatterns : [])
+  ];
+  const normalized = [];
+  const seen = new Set();
+  for (const raw of combined) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const withSlash = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+    const clean = withSlash.replace(/\/+$/, '');
+    if (clean.length <= 1) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key) || key === '/login' || key === '/signin') continue;
+    seen.add(key);
+    normalized.push(clean);
+  }
+  return normalized.sort((a, b) => b.length - a.length);
+}
+
+export function scanLegacySignals(absLegacy, srcRoot, opts = {}) {
   const absSrc = path.resolve(absLegacy, srcRoot);
   const files = collectAllSourceFiles(absSrc, { cwd: absLegacy, includeVue: true });
   const apiHints = new Set();
@@ -23,6 +61,15 @@ function scanLegacySignals(absLegacy, srcRoot) {
   const sessionStorageKeys = new Set();
 
   const AUTH_KEY_RE = /token|auth|user|session|csrf|xsrf|jwt|sso|oauth|tenant|role|perm/i;
+  const extraAuthPatterns = loadConfiguredAuthRoutePatterns(opts.authRoutePatterns);
+  const extraAuthBodies = extraAuthPatterns.map((p) => escapeRegExp(p.slice(1)));
+  const oauthSsoRe =
+    extraAuthBodies.length > 0
+      ? new RegExp(
+          `\\/oauth|\\/sso\\b|oidc|keycloak|saml|\\/(?:${extraAuthBodies.join('|')})(?=[/'"\`?\\s]|$)`,
+          'i'
+        )
+      : /\/oauth|\/sso\b|oidc|keycloak|saml/i;
 
   for (const f of files) {
     let code = '';
@@ -44,7 +91,7 @@ function scanLegacySignals(absLegacy, srcRoot) {
     const connectRe = /\bconnect\s*\([^,]+,\s*(\{[^}]{1,200}\}|[A-Za-z_$][A-Za-z0-9_$]*)/g;
     while ((m = connectRe.exec(code)) !== null) stateActions.add(`connect(${m[1].replace(/\s+/g, ' ').slice(0, 60)})`);
 
-    if (/\/oauth|\/ssoLogin|\/sso\b|msal|oidc|keycloak|saml/i.test(code)) authMechanisms.add('oauth-sso');
+    if (oauthSsoRe.test(code)) authMechanisms.add('oauth-sso');
     if (/withCredentials\s*:\s*true|credentials\s*:\s*['"]include['"]|document\.cookie|Cookies\.get/i.test(code)) {
       authMechanisms.add('cookie-session');
     }
@@ -73,7 +120,7 @@ function scanLegacySignals(absLegacy, srcRoot) {
   };
 }
 
-export function probeLegacy({ legacyDir = '../legacy-ref' } = {}) {
+export function probeLegacy({ legacyDir = '../legacy-ref', authRoutePatterns } = {}) {
   const absLegacy = path.resolve(CWD, legacyDir);
   if (!fs.existsSync(absLegacy)) {
     console.error(`❌ 未找到老项目目录: ${legacyDir}`);
@@ -82,7 +129,7 @@ export function probeLegacy({ legacyDir = '../legacy-ref' } = {}) {
 
   const stack = detectStack(absLegacy);
   const dag = buildDependencyGraph(absLegacy, stack.sourceRoot);
-  const signals = scanLegacySignals(absLegacy, stack.sourceRoot);
+  const signals = scanLegacySignals(absLegacy, stack.sourceRoot, { authRoutePatterns });
 
   const profile = {
     probedAt: new Date().toISOString(),

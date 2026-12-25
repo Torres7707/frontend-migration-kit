@@ -59,7 +59,8 @@ const DEFAULT_RULES = {
   apiUrlRegex: '^(\\/api\\/|\\/v\\d+\\/|https?:\\/\\/)',
   httpCalleeRegex: '^(axios|fetch|request|http|service|\\$http)(\\.(get|post|put|delete|patch))?$|\\.(post|put|delete|patch)$',
   uiFeedbackCalleeRegex: '^(message|notification|toast|Modal)\\.(error|warn|warning|success|info|confirm)$|^(alert|confirm)$',
-  stripUrlPrefixes: []
+  stripUrlPrefixes: [],
+  authRoutePatterns: ['/login', '/signin', '/oauth', '/callback', '/auth/callback', '/sso']
 };
 
 const STOPWORDS = new Set([
@@ -2860,7 +2861,7 @@ function cmdUnblockPlan(flags) {
     if (
       patchFile ||
       untrackedBackupDir ||
-      /hook|commit-msg|403|vs403463|entra|sso|auth|sc\s*cli|条件访问|鉴权/i.test(reasonBlob)
+      /hook|commit-msg|401|403|idp|oidc|sso|auth|token|条件访问|鉴权/i.test(reasonBlob)
     ) {
       queues.ENV_OR_HOOK_WITH_PATCH.push(entry);
     } else if (/模块外|out-of-module|jest|vitest|tsc|type|setup|spec\.|test\.|\bF[1-9]\b|单测|类型/i.test(reasonBlob)) {
@@ -3723,6 +3724,49 @@ function detectProjectAuthProfile(config) {
     mechanisms.add('oauth-sso');
   }
 
+  const rules = fs.existsSync(RULES_PATH) ? readJson(RULES_PATH, DEFAULT_RULES) : DEFAULT_RULES;
+  const normalizeAuthRoute = (raw) => {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const withSlash = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+    const clean = withSlash.replace(/\/+$/, '');
+    return clean.length > 1 ? clean : null;
+  };
+  const defaultAuthRoutes = DEFAULT_RULES.authRoutePatterns.map(normalizeAuthRoute).filter(Boolean);
+  const defaultAuthRouteSet = new Set(defaultAuthRoutes.map((r) => r.toLowerCase()));
+  const configuredAuthRoutes = (Array.isArray(rules?.authRoutePatterns) ? rules.authRoutePatterns : defaultAuthRoutes)
+    .map(normalizeAuthRoute)
+    .filter(Boolean);
+  const existingCustomAuthRoutes = (Array.isArray(existing.customAuthRoutes) ? existing.customAuthRoutes : [])
+    .map(normalizeAuthRoute)
+    .filter(Boolean);
+  const allAuthRoutePatterns = [...new Set([...defaultAuthRoutes, ...configuredAuthRoutes, ...existingCustomAuthRoutes])]
+    .sort((a, b) => b.length - a.length);
+  const extraAuthRoutePatterns = [...new Set([...configuredAuthRoutes, ...existingCustomAuthRoutes])]
+    .filter((r) => !defaultAuthRouteSet.has(r.toLowerCase()))
+    .sort((a, b) => b.length - a.length);
+  const allPatternBodies = allAuthRoutePatterns.map((p) => escapeRegExp(p.slice(1)));
+  const extraPatternBodies = extraAuthRoutePatterns.map((p) => escapeRegExp(p.slice(1)));
+  const oauthSsoRe =
+    extraPatternBodies.length > 0
+      ? new RegExp(
+          `\\/oauth|\\/sso\\b|msal|oidc|keycloak|saml|login\\.microsoftonline|\\/(?:${extraPatternBodies.join('|')})(?=[/'"\`?\\s]|$)`,
+          'i'
+        )
+      : /\/oauth|\/sso\b|msal|oidc|keycloak|saml|login\.microsoftonline/i;
+  const routeReSource = `['"](\\/(?:${allPatternBodies.join('|')})(?:\\/[a-zA-Z0-9_-]+)?)['"]`;
+  const epPatternBodies = [
+    ...extraPatternBodies,
+    'oauth\\/token',
+    'oauth\\/authorize',
+    'refresh',
+    'logout',
+    'current-?user',
+    'me'
+  ];
+  const epReSource = `['"](\\/(?:[^'"\\s]{1,78}\\/)?(?:${epPatternBodies.join('|')}))['"]`;
+
   const AUTH_KEY_RE = /token|auth|user|session|csrf|xsrf|jwt|sso|oauth|tenant|role|perm/i;
   const filesToScan = [
     ...collectSourceFiles(config.newRoot),
@@ -3737,7 +3781,7 @@ function detectProjectAuthProfile(config) {
     } catch {
       continue;
     }
-    if (/\/oauth|\/ssoLogin|\/sso\b|msal|oidc|keycloak|saml|login\.microsoftonline/i.test(text)) {
+    if (oauthSsoRe.test(text)) {
       mechanisms.add('oauth-sso');
     }
     if (/withCredentials\s*:\s*true|credentials\s*:\s*['"]include['"]|document\.cookie|Cookies\.get|X-CSRF-Token|X-XSRF-TOKEN/i.test(text)) {
@@ -3763,12 +3807,12 @@ function detectProjectAuthProfile(config) {
         mechanisms.add('token-storage');
       }
     }
-    const routeRe = /['"](\/(?:ssoLogin|login|signin|oauth(?:\/[a-zA-Z0-9_-]+)?|callback|auth\/callback))['"]/gi;
+    const routeRe = new RegExp(routeReSource, 'gi');
     while ((m = routeRe.exec(text)) !== null) {
       authRoutes.add(m[1]);
       if (/^\/(?:login|signin)$/i.test(m[1])) hasFormLoginRoute = true;
     }
-    const epRe = /['"](\/[^'"\s]{1,78}(?:ssoLogin|oauth\/token|oauth\/authorize|refresh|logout|current-?user|\/me))['"]/gi;
+    const epRe = new RegExp(epReSource, 'gi');
     while ((m = epRe.exec(text)) !== null) {
       authEndpoints.add(m[1]);
     }

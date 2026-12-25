@@ -1,6 +1,6 @@
 # Open Web Components / 定制框架目标规范手册
 
-本仓库**零硬编码任何公司内部基类、标签前缀或私服封装**。所有定制细节必须严格从 `.migrate/exemplar-profile.json` 与 `.migrate/exemplar-playbook.md`（标杆新项目探测结果）读取并遵守：
+本仓库**零硬编码任何私有定制基类、标签前缀或私服封装**。所有定制细节必须严格从 `.migrate/exemplar-profile.json` 与 `.migrate/exemplar-playbook.md`（标杆新项目探测结果）读取并遵守：
 
 ## 核心约定
 1. **基类与标签前缀**：

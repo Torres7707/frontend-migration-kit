@@ -10,7 +10,7 @@
 
 ## 为什么采用“双源驱动（标杆范本 × 老业务基准）”？
 
-1. **解决定制框架“AI 不懂规范”痛点**：公开大模型不知道你公司基于 Open Web Components 封装了什么基类、私有组件标签前缀、鉴权拦截器或 `@web/test-runner` 单测约定。`probe-exemplar` 先只读学习你做过的标杆新项目（支持主标杆 + 多个补充范本），自动提取写法样板并继承标杆已有的 `.github/skills/`。
+1. **解决定制框架“AI 不懂规范”痛点**：公开大模型不知道团队基于 Open Web Components 封装了什么基类、私有组件标签前缀、鉴权拦截器或 `@web/test-runner` 单测约定。`probe-exemplar` 先只读学习你做过的标杆新项目（支持主标杆 + 多个补充范本），自动提取写法样板并继承标杆已有的 `.github/skills/`。
 2. **解决从 0 迁移“顺序乱、全盘红”痛点**：`probe-legacy` 扫全库 `import/require` 建静态依赖 DAG，检出循环依赖与高频公共组件，自动切成可编译拓扑波次（`Wave 0 常量工具 → Wave 1 HTTP/鉴权 → Wave 2 状态/服务 → Wave 3 公共组件 → Wave 4 页面/路由`）。
 3. **解决“迁完半年才发现漏逻辑”痛点**：每迁完 1 个模块，立刻桥接 `parity.mjs` 执行 **AST 双向对账（含 `.vue` `<template>` 的 `v-if`/`v-show`、Vuex、React `connect()`、Open-WC `html\`...\`` 与 `CustomEvent`）→ 修复 → 独立裁判交叉复审 → 原子 commit**；收官前再用 `parity-preflight` 扫多栈运行时反模式并运行仓库外 Playwright 黑盒对拍。
 
@@ -47,7 +47,7 @@ git worktree add ../legacy-ref <老项目分支名>
 | `.github/skills/migrate-core/scripts/parity.mjs` | 多栈 AST 对账、状态机、清障、Preflight 与一键 Playwright `e2e-run` CLI |
 | `.github/skills/migrate-core/scripts/parity-e2e.spec.ts` | 仓库外 Playwright 双端同源 HAR 回放与跨端口认证同步模板 |
 | `.github/skills/migrate-core/scripts/lib/` | 9 个零外部依赖模块：`fs-git` / `vue-sfc` / `openwc-ast` / `stack-detect` / `dep-graph` / `exemplar-prober` / `legacy-prober` / `blueprint` / `codemod` |
-| `.github/skills/migrate-core/references/adapters-{react,vue,openwc}.md` | 三大技术栈迁移映射与踩坑手册（零硬编码公司内部细节） |
+| `.github/skills/migrate-core/references/adapters-{react,vue,openwc}.md` | 三大技术栈迁移映射与踩坑手册（零硬编码私有定制细节） |
 | `.github/skills/migrate-probe-exemplar/` | 标杆新项目探测器 Skill + `/migrate-probe-exemplar` |
 | `.github/skills/migrate-probe-legacy/` | 老项目业务与依赖 DAG 探测器 Skill + `/migrate-probe-legacy` |
 | `.github/skills/migrate-plan/` | 双源迁移蓝图规划器 Skill + `/migrate-plan` |

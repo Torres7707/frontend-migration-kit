@@ -31,7 +31,7 @@
    - **防连坐铁律**：与本次改动无关的历史红灯套件不阻断提交，仅在回报备注文件名即可；
 3. 若项目配置了 `buildCmd`，跑 `npm run build` 通过；
 4. 若有实质改动：显式 `git add <源码与单测文件...>`（严禁 `git add .`），按传入的 `recentCommitSubjects` 仓库提交规范做本地 commit（严禁 `--no-verify`、严禁 `git push`）；
-   - 若外部 `commit-msg` hook / SSO / Entra 鉴权失败，保留说明并立即返回 `STATUS: AUTH_BLOCKED`；
+   - 若外部 `commit-msg` hook / SSO / OIDC / IdP 鉴权失败，保留说明并立即返回 `STATUS: AUTH_BLOCKED`；
    - 若核查后全部确认为误报/已安全处理，不做空提交，返回 `STATUS: CLEAN`。
 
 ## 返回格式（不超过 5 行）

@@ -61,7 +61,7 @@
    ```bash
    git commit -m '<遵循 recentCommitSubjects 的标题，默认 fix(parity/<模块名>): align legacy behavior and sync unit tests>' -m 'Resolved items from .parity/<模块名>-diagnosis.md'
    ```
-   - 若因外部 `commit-msg` hook / Entra / SSO / `403` 鉴权失效导致提交失败，立即保留当前改动运行：
+   - 若因外部 `commit-msg` hook / SSO / OIDC / IdP / `401` / `403` 鉴权失效导致提交失败，立即保留当前改动运行：
      ```bash
      node .github/skills/migrate-core/scripts/parity.mjs quarantine <模块名> --auth-blocked --reason 'AUTH_BLOCKED: commit-msg hook 鉴权失败: <报错>'
      ```

@@ -85,7 +85,8 @@ function syncParityBridge(blueprint, exemplar) {
       apiUrlRegex: '^(\\/api\\/|\\/v\\d+\\/|https?:\\/\\/)',
       httpCalleeRegex: '^(axios|fetch|request|http|service|\\$http)(\\.(get|post|put|delete|patch))?$|\\.(post|put|delete|patch)$',
       uiFeedbackCalleeRegex: '^(message|notification|toast|Modal)\\.(error|warn|warning|success|info|confirm)$|^(alert|confirm)$',
-      stripUrlPrefixes: []
+      stripUrlPrefixes: [],
+      authRoutePatterns: ['/login', '/signin', '/oauth', '/callback', '/auth/callback', '/sso']
     });
   }
 

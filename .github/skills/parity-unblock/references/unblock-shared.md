@@ -2,10 +2,10 @@
 
 本任务目标：在批量解封 `BLOCKED` 模块之前，先一次性排掉**共性环境阻塞与公共底座红灯**，避免后面每个模块重复撞同一堵墙。
 
-## 步骤 1：外部提交鉴权预检（若阻塞记录含 `hook` / `commit-msg` / `Entra` / `SSO` / `403`）
+## 步骤 1：外部提交鉴权预检（若阻塞记录含 `hook` / `commit-msg` / `SSO` / `OIDC` / `IdP` / `401` / `403`）
 1. 阅读 `unblock-plan` 传入的 `hasCommitMsgHook` 与 `recentCommitSubjects`（记住仓库真实提交信息格式，例如工单前缀规范）。
-2. 若历史阻塞涉及 `commit-msg` hook（如 `SC CLI`、`VS403463`、`Microsoft Entra`、条件访问拒绝等），检查 `.git/hooks/commit-msg` 或 `.husky/commit-msg` 的鉴权依赖，在只读/无破坏前提下测试当前鉴权是否已恢复（如 `git commit --dry-run` 或对应 CLI 的 status/whoami 命令）。
-3. **红线**：严禁使用 `--no-verify` 或修改/删除公司 `commit-msg` hook。若外部登录态或网络策略**仍然失效**，立即停止并返回 `AUTH_BLOCKED: <需要用户恢复的具体登录/权限说明>`，不要继续修改业务代码。
+2. 若历史阻塞涉及 `commit-msg` hook（如外部认证 CLI、SSO / OIDC / IdP、401/403 鉴权失败、条件访问拒绝等），检查 `.git/hooks/commit-msg` 或 `.husky/commit-msg` 的鉴权依赖，在只读/无破坏前提下测试当前鉴权是否已恢复（如 `git commit --dry-run` 或对应 CLI 的 status/whoami 命令）。
+3. **红线**：严禁使用 `--no-verify` 或修改/删除仓库 `commit-msg` hook。若外部登录态或网络策略**仍然失效**，立即停止并返回 `AUTH_BLOCKED: <需要用户恢复的具体登录/权限说明>`，不要继续修改业务代码。
 
 ## 步骤 2：全局类型检查与共享失败单测复核
 1. 读取 `.parity/config.json` 确认 `typecheckCmd`、`unitTest.runCmd`、`buildCmd`。

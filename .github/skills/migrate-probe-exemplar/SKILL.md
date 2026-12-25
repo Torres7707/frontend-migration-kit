@@ -1,6 +1,6 @@
 ---
 name: migrate-probe-exemplar
-description: 只读探测已知标杆新项目（支持主标杆 + 补充范本），学习其技术栈、公司内部 Open-WC 定制基类/标签前缀、单测框架、现有 AI Skills 与 Golden 写法样板。当用户调用 /migrate-probe-exemplar 或指定标杆参考项目时触发。
+description: 只读探测已知标杆新项目（支持主标杆 + 补充范本），学习其技术栈、团队定制 Open-WC 基类/标签前缀、单测框架、现有 AI Skills 与 Golden 写法样板。当用户调用 /migrate-probe-exemplar 或指定标杆参考项目时触发。
 ---
 
 # 标杆新项目探测器（migrate-probe-exemplar）
