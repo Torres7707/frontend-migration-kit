@@ -6,7 +6,10 @@
 原生覆盖 **React / Vue / Open Web Components（含基于 `open-wc` / Lit 定制的团队内部框架）**，重点打磨 **`Vue → Open-WC`** 与 **`React → Open-WC`** 两条迁移动线；整合升级自 `copilot-migration-parity`（`v2.5.1`），以 MIT 开源（见文末 License）。
 
 - **5 分钟判断**：适合已有新栈标杆、要把老项目业务逻辑 1:1 迁过去的团队。复制到业务项目的只有 `.github/`（可选另加 `.vscode/settings.migration.example.json`、`.parity/allowed-diffs.example.md`），**100% 零第三方运行时依赖**；套件根 `package.json`（含 `typescript`）仅供自测本套件。
-- **实跑边界**：命令与输出均在 **bash** 下实跑验证；`shop-app`（`legacy`：React 16 + Redux + Webpack 4 → `main`：React 18 + TS + Vite）已完成 **6 模块全部迁完并封板**（标「实跑走查已验证」）。Windows、Vue / Open-WC 实栈迁移、编辑器点击路径、`e2e-run` 录放与登录全链路、`/parity-unblock` 真实清障、`preflight` HIGH/MEDIUM 修复等**未在本次验证**。
+- **实跑边界**：标「实跑走查已验证」的命令与脚本输出均在 **bash** 下实跑验证，已完成两条端到端实跑链路：
+  - 官方配套演练仓库 [`Torres7707/fmk-demo`](https://github.com/Torres7707/fmk-demo)（`legacy`：React 16 → `main`：Open-WC / Lit 3，含独立标杆分支 `exemplar`）：**9/9 模块全部由独立裁判子代理封板**、`verify-map` 15/15（100%）文件映射、Open-WC `preflight` 0 HIGH / 0 MEDIUM、Vitest 20/20。
+  - 历史同栈走查示例 `shop-app`（`legacy`：React 16 + Redux + Webpack 4 → `main`：React 18 + TS + Vite）：**6/6 模块全部迁完并封板**。
+  - Windows / Linux、Vue → Open-WC 实栈迁移、编辑器点击路径、`e2e-run` 录放与登录全链路、`/parity-unblock` 真实清障、`preflight` HIGH/MEDIUM 修复等仍**未在本次验证**。
 - **标签口径**：`实跑走查已验证`＝走查真跑过；`按源码/单测核对`＝核对源码与单测但未在走查触发；`未在本次验证`＝尚未实跑（完整清单见「参考区 → 本文档的验证状态」）。
 
 | 适合（什么时候用它） | 不适合 / 它不替你做什么（边界） |
@@ -18,8 +21,8 @@
 | 愿意一次性拍板依赖替换与高风险老包的负责人 | **不替你拍板高风险老包**：蓝图里列出的 `riskyLegacyPackages` 需要你一次性确认换成什么 |
 
 **读者导航**：
-- 第一次接触、想 3 分钟看到蓝图 → [3 分钟体验路径](#3-分钟体验路径)
-- 准备完整迁移一个项目 → [全生命周期主线（步骤 0~8）](#全生命周期主线步骤-08) → [完整示例（`shop-app` 实跑）](#完整示例同一个仓库的老分支--新分支)
+- 第一次接触、想零准备 3 分钟看到蓝图 → [3 分钟体验路径](#3-分钟体验路径)（基于官方演练仓库 `Torres7707/fmk-demo`，装好后发指令给 AI 走 Skill 即可）
+- 准备完整迁移一个项目 → [全生命周期主线（步骤 0~8）](#全生命周期主线步骤-08) → [完整示例（`shop-app` 历史实跑）](#完整示例同一个仓库的老分支--新分支)（`shop-app` 为 React 16 → React 18 历史实跑记录，非 `fmk-demo`）
 - 项目已经重构完、只想对账修差 → [已有重构完的项目：直接跑对账（`/parity-auto`）](#已有重构完的项目直接跑对账parity-auto)
 - 查术语、目录、CLI 参数、报错、验证边界 → [常见卡点与报错对照表](#常见卡点与报错对照表) 与 [参考区](#参考区)
 
@@ -37,6 +40,17 @@
 1. **定制框架「AI 不懂规范」**：公开大模型不懂团队基于 Open Web Components 封装的基类、私有标签前缀、鉴权拦截器或 `@web/test-runner` 约定。`probe-exemplar` 只读学习标杆（支持 `--extra` 补充范本），提取 7 类角色（http/auth/store/router/unitTest/page/component）的 `goldenSnippets`、`extraSnippets`、`customBaseClasses` / `customElementTagPrefix`，并继承标杆已有 AI 资产（`stack.existingAiAssets`，如 `.github/skills/`）。
 2. **解决从 0 迁移「顺序乱、全盘红」痛点**：`probe-legacy` 扫全库 `import` / `require`（TS AST 优先，无 `typescript` 时回退扫描；支持 `@/`、`~/` 与 tsconfig `paths` 别名）建静态依赖 DAG，用 Tarjan 强连通分量检出循环依赖与高频公共组件，自动切成可编译拓扑波次（`Wave 0 常量工具 → Wave 1 HTTP/鉴权 → Wave 2 状态/服务 → Wave 3 公共组件 → Wave 4 页面/路由`）。
 3. **解决「迁完半年才发现漏逻辑」痛点**：每迁完 1 个模块，立刻桥接 `parity.mjs` 执行 **AST 双向对账（含 `.vue` `<template>` 的 `v-if` / `v-show`、Vuex `StoreDispatch`、Vue `ComponentEvent`、React `connect()`、Open-WC `html` 模板与 `CustomEvent`）→ 修复 + 单测 + 原子 commit → mark-fixed → 独立裁判 recheck → mark-verified**；收官前再用 `parity-preflight` 扫多栈运行时反模式并运行仓库外 Playwright 黑盒对拍。
+
+官方演练仓库 [`Torres7707/fmk-demo`](https://github.com/Torres7707/fmk-demo) 跨栈完整演练战果（React 16 → Open-WC / Lit 3，独立标杆分支 `exemplar`）：
+
+| 指标 | 实跑结果 |
+| --- | --- |
+| 模块封板 | Wave 0→4 共 **9/9 模块 VERIFIED**，全部由独立裁判子代理（按 `worker-recheck.md` 手册，走查会话命名为 `parity-judge`）执行 `recheck` / `run-tests` / `mark-verified` |
+| 文件映射覆盖 | `verify-map` 与 `verify-map --strict-new` 均为 **15/15（100%）** |
+| 对账核销 | 累计核销 **1 处 `MISSING`、2 处 `EXTRA`** |
+| 提测前终检 | `preflight --stack openwc` **HIGH: 0 \| MEDIUM: 0**，Vitest **20/20** 通过，Vite build 通过 |
+
+为什么必须坚持独立裁判：这轮演练中独立裁判真实打回并推动修复了 **3 处 Lit 缺陷**——① 模板 `${bool && html\`...\`}` 在条件为 `false` 时把字面量 `"false"` 渲染进 DOM；② `@property` 默认值判断失误导致条件渲染误触发；③ store 同步覆写用户尚未保存的表单输入。这些都不是「能不能编译」的问题，只有独立复审对照老分支行为才会暴露。
 
 你和 AI、两个 CLI 怎么分工：
 
@@ -59,54 +73,163 @@ flowchart TD
 ---
 
 ## 3 分钟体验路径
-目标：不改老代码、不开始大规模迁移，只跑通 **clone → 装进新项目 → 双源探测 → 看到 `.migrate/migration-blueprint.md`（含波次与 `riskyLegacyPackages`）**。命令与输出来自 `shop-app` 实跑走查（独立标杆 `../exemplar-app` 探测未在本次验证）；完整 `.gitignore`、Vitest 范围、跨仓库 worktree 与步骤 4~8 见主线。
+目标：不改老代码、不开始大规模迁移，只跑通 **clone → 装进新项目 → 双源探测 → 看到 `.migrate/migration-blueprint.md`（含波次与 `riskyLegacyPackages`）**。本节基于官方配套演练仓库 [`Torres7707/fmk-demo`](https://github.com/Torres7707/fmk-demo) 的真实三分支（`main` 新栈骨架 / `legacy` 老栈工单台 / `exemplar` Open-WC 标杆公告板），命令与 stdout 均来自干净临时目录重跑；完整 `.gitignore` 说明、跨仓库 worktree 与步骤 4~8 见主线。
 
 ### 快 1：clone 套件并准备目录
+在一个**空目录 `workspace/`** 下执行下面命令（不要在已有 git 仓库内部建 `workspace/`）：它会先 clone 出默认分支为 `main`（Open-WC / Lit 3 起步骨架）的 `demo-app/`，以及本套件 `frontend-migration-kit/`；再从 `demo-app` 挂出两个只读 worktree——`../legacy-ref`（`legacy` 分支，React 16 工单台）与 `../exemplar-ref`（`exemplar` 分支，Open-WC 标杆公告板）。最终四个目录同级并排：
+```text
+workspace/
+├── demo-app/                # 目标新项目（main 分支：Open-WC / Lit 3 骨架）
+├── legacy-ref/              # 老分支只读参考（legacy 分支 worktree）
+├── exemplar-ref/            # 独立标杆只读参考（exemplar 分支 worktree）
+└── frontend-migration-kit/  # 本套件 clone（复制 .github/ 的来源）
+```
+
 ```bash
 node --version && git --version
-git clone <本仓库地址> frontend-migration-kit
-cd shop-app && git checkout main && cd ..
-git -C ./shop-app worktree add ../legacy-ref legacy
+git clone https://github.com/Torres7707/fmk-demo.git demo-app
+git clone https://github.com/Torres7707/frontend-migration-kit.git frontend-migration-kit
+git -C ./demo-app worktree add ../legacy-ref legacy
+git -C ./demo-app worktree add ../exemplar-ref exemplar
 ```
 
-- **应该看到**：打印 Node / git 版本（本次走查 Node v26 / npm 11 已验证；最低 Node 版本未在本次验证）；`shop-app/`、`../legacy-ref/`、`frontend-migration-kit/` 同级并排。全新空目录的新项目先在里面执行 `git init`。
-- **出错怎么办**：`node` / `git` 找不到 → 先安装；`destination path ... already exists` → 已 clone 过直接用；`invalid reference: legacy` → 用 `git -C ./shop-app branch -a` 查真实分支名。
+- **应该看到**：打印 Node / git 版本（本次走查与重跑在 Node v26 / npm 11 上验证；最低 Node 版本未在本次验证）；两条 `worktree add` 均直接成功（普通默认 clone 会自动建立跟踪 `origin/legacy`、`origin/exemplar` 的本地分支，本次重跑实测输出 `Preparing worktree (new branch 'legacy')` / `HEAD is now at 8984af9 ...` 与 `Preparing worktree (new branch 'exemplar')` / `HEAD is now at e99ac49 ...`），直接使用本地分支名 `legacy` 与 `exemplar` 即可。
+- **出错怎么办**：
+  - `node` / `git` 找不到 → 先安装；`destination path ... already exists` → 已 clone 过直接复用。
+  - `fatal: invalid reference: legacy`（常见于 `--depth 1` 浅克隆或 `--single-branch` 只拉了 `main`）→ 先把远端分支取回本地再挂 worktree，或改用远端引用挂载：
+    ```bash
+    git -C ./demo-app fetch origin legacy exemplar
+    git -C ./demo-app worktree add ../legacy-ref origin/legacy
+    git -C ./demo-app worktree add ../exemplar-ref origin/exemplar
+    ```
+  - 其他分支名不对 → 用 `git -C ./demo-app branch -r` 查看远端分支名；`../legacy-ref` 目录已存在 → 先 `git -C ./demo-app worktree remove ../legacy-ref` 清理或换目录名。
 
-### 快 2：把套件复制进 `shop-app` 并提交
-先追加主线步骤 2 的 `.gitignore` 块（至少含 `node_modules/`、`dist/` 与 `.migrate`/`.parity` 过程产物），再在 `shop-app/` 根目录执行：
+### 快 2：把套件复制进 `demo-app` 并提交
+在 `demo-app/` 根目录执行下面命令（**当前 shell 需停留在 `demo-app/` 内**）。注意：`demo-app` 自带的 `.gitignore` 已经忽略 `node_modules/`、`dist/`、`coverage/`，下面用 `cat >> .gitignore` **追加**（不覆盖）`.migrate` / `.parity` 过程产物与清单文件，同时保留需入库的 `.parity/allowed-diffs.md`、`SUMMARY.md`、`config.json`：
 ```bash
-mkdir -p .github .vscode .parity && cp -R ../frontend-migration-kit/.github/. .github/
-cp ../frontend-migration-kit/.vscode/settings.migration.example.json .vscode/settings.migration.example.json && cp .vscode/settings.migration.example.json .vscode/settings.json
-cp ../frontend-migration-kit/.parity/allowed-diffs.example.md .parity/allowed-diffs.example.md && npm install
+cd demo-app
+mkdir -p .github .vscode .parity
+cp -R ../frontend-migration-kit/.github/. .github/
+cp ../frontend-migration-kit/.vscode/settings.migration.example.json .vscode/settings.migration.example.json
+cp .vscode/settings.migration.example.json .vscode/settings.json
+cp ../frontend-migration-kit/.parity/allowed-diffs.example.md .parity/allowed-diffs.example.md
+cat >> .gitignore <<'EOF'
+.migrate/tmp-*
+.migrate/dependency-dag.json
+.migrate/*-profile.json
+.migrate/migration-blueprint.json
+.migrate/state.json
+.migrate/history.jsonl
+.parity/*-audit.md
+.parity/*-diagnosis.md
+.parity/*-recheck.md
+.parity/e2e-report.md
+.parity/preflight-report.md
+.parity/e2e-auth-profile.json
+.parity/tmp-*
+.parity/snapshots/
+.parity/diagnosis/
+.parity/quarantine/
+.parity/har/
+.parity/golden/
+.parity/auth.json
+.parity/auth-session.json
+.neutrality-terms.local.json
+neutrality-terms.json
+neutrality-terms.state.json
+EOF
+npm install
 git add .gitignore .github .vscode .parity/allowed-diffs.example.md
-node .github/skills/migrate-core/scripts/migrate.mjs guard-commit && git commit -m 'chore: install frontend-migration-kit skills'
+node .github/skills/migrate-core/scripts/migrate.mjs guard-commit
+git commit -m 'chore: install frontend-migration-kit skills'
+git status --short
 ```
 
-- **应该看到**：`guard-commit` 打印 `✅ 提交前守卫通过：暂存区与工作区均未出现内部名称清单文件，可以安全提交。`；提交后 `git status --short` 为空（探测后新增的三份 `.migrate/*.md` 报告可后续补提交，不提交也不影响运行）。
-- **出错怎么办**：`guard-commit` 退出 `2`（命中清单）→ `git reset HEAD -- <清单文件>` 移除；退出 `3`（git 故障）→ 修复后重跑；两者都停止提交、严禁跳过。AST 扫描需本地 `typescript`（装在别处设 `PARITY_TS_PATH`）；单测误扫 `parity-e2e.spec.ts` 报 `@playwright/test` 缺失时按步骤 2 限定 `test.include`。
+- **应该看到**：`npm install` 正常完成（本次重跑中 `demo-app` 已跟踪的 `package-lock.json` 未被改动、无新增未跟踪锁文件）；`guard-commit` 打印 `✅ 提交前守卫通过：暂存区与工作区均未出现内部名称清单文件，可以安全提交。`；`git commit` 成功，最后一行 `git status --short` 输出为空。
+- **关于单测范围**：`demo-app` 的 `vite.config.ts` 已预置 `test.include: ['src/**/*.{test,spec}.{ts,tsx}']`，不会误扫套件自带的 `parity-e2e.spec.ts`；若换用你自己的项目遇到 `@playwright/test` 缺失报错，按下方主线步骤 2 限定 `test.include`。
+- **出错怎么办**：`guard-commit` 退出 `2`（命中清单）→ `git reset HEAD -- <清单文件>` 移除；退出 `3`（git 故障）→ 修复后重跑；两者都停止提交、严禁跳过。AST 扫描需本地 `typescript`（`demo-app` 已装；装在别处时设 `PARITY_TS_PATH`）。
 
-### 快 3：双源探测
-在 `shop-app/` 执行（有人工模式 stderr 清单提示；示例用目标项目自身 `--dir .` 当标杆为实跑已验证）：
+**装好后怎么让 AI 接手（快 3、快 4 的首选主线）**：本套件的核心定位是「**你发指令，AI 按 Skill 手册自动调度子代理和脚本**」，只手工敲 `node` 会漏掉 Skill 里的子代理精读、集中拍板写回与后续调度。套件已复制进 `demo-app/.github/`，按你的 AI 助手选一种触发方式：
+- **VS Code Copilot Agent**：在 Agent 会话依次发送 `/migrate-probe-exemplar`、`/migrate-probe-legacy`、`/migrate-plan`（装好后对应 `.github/prompts/*.prompt.md` 入口）。
+- **Claude Code / Cursor / Codex / Antigravity 等**：直接把对应 `SKILL.md` 路径发给 AI 加载执行，例如：
+  - `请按 .github/skills/migrate-probe-exemplar/SKILL.md 探测标杆 ../exemplar-ref`
+  - `请按 .github/skills/migrate-probe-legacy/SKILL.md 探测老项目 ../legacy-ref`
+  - `请按 .github/skills/migrate-plan/SKILL.md 生成迁移蓝图`
+- **诚实边界**：**各家编辑器界面里点哪个按钮 / 菜单加载 prompt 或 skill 未在本次实测**；上面给出的是可直接复制发给 AI 的文字指令模板。
+
+### 快 3：双源探测（首选：发给 AI 走 Skill）
+在 `demo-app/` 根目录对应的 AI 会话里依次做标杆探测与老项目探测（标杆用独立外部目录 `../exemplar-ref`，不再拿目标项目自己当标杆）：
+
+1. **标杆探测（`migrate-probe-exemplar`）**
+   - **你发给 AI 的话**：VS Code Copilot Agent 发 `/migrate-probe-exemplar`（若未自动带上路径，补一句「标杆目录是 `../exemplar-ref`」）；其他客户端直接发：
+     ```text
+     请按 .github/skills/migrate-probe-exemplar/SKILL.md 探测标杆 ../exemplar-ref
+     ```
+   - **AI 按 `SKILL.md` 会做什么**（以下 AI 行为按 `SKILL.md` 规范说明，非编辑器点击实测）：严格只读标杆目录（不改标杆文件、不读 `.env*`），先运行 `migrate.mjs probe-exemplar --dir ../exemplar-ref`；随后**派发只读子代理**精读 `.migrate/exemplar-profile.json` 中的 `goldenSnippets`、`extraSnippets` 与 `stack.existingAiAssets`（如 `.github/copilot-instructions.md`），向 `.migrate/exemplar-playbook.md` **补写最多 1 页关键工程约定**（定制基类特有生命周期/上下文/注入方式、HTTP 封装与全局错误拦截、认证/Token 读取位置与 header 名（不记值）、高频组件用法与 `@web/test-runner` / Vitest / Jest 单测模板）；最后向你汇报 **4 行摘要**（技术栈、自定义基类与标签前缀、可继承 AI 资产数 `stack.existingAiAssets`、Golden 样板数 `goldenSnippets` + `extraSnippets`）并提示下一步发 `/migrate-probe-legacy`。
+2. **老项目探测（`migrate-probe-legacy`）**
+   - **你发给 AI 的话**：VS Code Copilot Agent 发 `/migrate-probe-legacy`；其他客户端直接发：
+     ```text
+     请按 .github/skills/migrate-probe-legacy/SKILL.md 探测老项目 ../legacy-ref
+     ```
+   - **AI 按 `SKILL.md` 会做什么**（按 `SKILL.md` 规范说明）：确认 `../legacy-ref` 存在后严格只读运行 `migrate.mjs probe-legacy --dir ../legacy-ref`；审阅 `.migrate/legacy-summary.md`（技术栈、文件/模块规模、Wave 0→4 分布、循环依赖、高频复用组件与鉴权信号）并输出精简摘要，提示下一步发 `/migrate-plan`；若老项目本地可启动且你同意，会提醒可选的动刀前安全网——录制老分支 P0 黑盒金标准（`parity.mjs e2e-run --mode record`，**录放全链路未在本次验证**）。
+
+**等价底层脚本命令**（供手动执行或核对；**只跑 CLI 不会自动完成** Skill 里的只读子代理精读样板补写 playbook、摘要汇报与后续子代理调度）。在 `demo-app/` 执行：
 ```bash
-node .github/skills/migrate-core/scripts/migrate.mjs probe-exemplar --dir .
+node .github/skills/migrate-core/scripts/migrate.mjs probe-exemplar --dir ../exemplar-ref
 node .github/skills/migrate-core/scripts/migrate.mjs probe-legacy --dir ../legacy-ref
 ```
 
-- **应该看到**：stderr 先打印 `🧾 本地内部名称清单：~/.frontend-migration-kit/neutrality-terms.json` 及新增条目提示（不会出现在 `.migrate/` 产物或 `--json` stdout 中）；stdout 打印 `✅ 标杆新项目探测完成 -> .migrate/exemplar-profile.json & .migrate/exemplar-playbook.md` 与 `✅ 老项目探测与依赖 DAG 生成完成 -> .migrate/legacy-profile.json & .migrate/legacy-summary.md`（`shop-app` 为 `技术栈: react | 文件: 6 | 模块: 6 | 循环依赖: 0`）。
-- **出错怎么办**：`未找到...目录` → `--dir` 路径不存在；`技术栈: vanilla | 文件: 0` → `--dir` 指错层级或指到了 `src`（读不到 `package.json`），老项目推荐指仓库根 `../legacy-ref`。
+- **脚本真实 stdout**（本次干净临时目录重跑，两条退出码均为 `0`，与 stderr 分开捕获，字节级一致）：
+  ```text
+  ✅ 标杆新项目探测完成 -> .migrate/exemplar-profile.json & .migrate/exemplar-playbook.md
+     技术栈: openwc | 构建: vite | 单测: web-test-runner | 标签前缀: demo-
+  ✅ 老项目探测与依赖 DAG 生成完成 -> .migrate/legacy-profile.json & .migrate/legacy-summary.md
+     技术栈: react | 文件: 15 | 模块: 9 | 循环依赖: 0
+  ```
+- **stderr 的内部名称清单提示（不会写进 `.migrate/` 产物或 stdout）**：每次探测前都会往 **stderr** 打印 `🧾 本地内部名称清单：...`：
+  - 默认清单在主目录下时首行打印 `🧾 本地内部名称清单：~/.frontend-migration-kit/neutrality-terms.json`；当 `FMK_NEUTRALITY_HOME` 指向主目录之外（且位于所有 git 仓库之外）时，首行不打印绝对路径，而打印说明：`🧾 本地内部名称清单：neutrality-terms.json（目录在本机、仓库之外；未打印绝对路径，默认位于 <homedir>/.frontend-migration-kit，可用 FMK_NEUTRALITY_HOME 指定）`。
+  - 首次空清单跑 `probe-exemplar` 时，本次重跑打印 `新增 10 条，当前共 10 条（仅保存在本机、仓库之外，绝不上传）` 并列出条目（`@fmk-demo/notice-board-exemplar`、`fmk-demo`、`notice-board-exemplar`、owner 名、`demo-` 标签与 `BaseElement` 等）；紧接着跑 `probe-legacy` 时打印 `新增 2 条，当前共 12 条...`（只新增老项目包名相关 2 条）。若清单已含全部候选，则显示 `新增 0 条，当前共 N 条...` 且**不打印条目列表**。请勿把这些条目复制进提交、报告或日志。
+- **脚本产出的标杆与业务画像**（走 Skill 时 AI 会在这些文件基础上补写工程约定）：打开 `.migrate/exemplar-playbook.md` 与 `.migrate/legacy-summary.md` 可见——标杆命中 **7 类角色共 11 条 `goldenSnippets`**（http 1 / auth 1 / store 2 / router 1 / unitTest 2 / page 2 / component 2）、自定义基类 **`BaseElement`**（`stack.customBaseClasses`，另有公开基类 `LitElement`）、`demo-` 前缀 **6 个自定义标签**，以及可继承 AI 资产 **`.github/copilot-instructions.md`**（`stack.existingAiAssets`）；老项目聚合为 **15 个文件 / 9 个模块 / 0 循环依赖**，检出 **2 个高频复用组件**（`ConfirmModal`、`StatusBadge`）。
+- **出错怎么办**：`❌ 未找到标杆新项目目录` / `❌ 未找到老项目目录` → `--dir` 路径不存在（确认 AI 或终端当前工作目录在 `demo-app/` 内）；`技术栈: vanilla | 文件: 0` → `--dir` 指错层级或指到了 `src`（读不到 `package.json`），老项目推荐指仓库根 `../legacy-ref`；若提示清单目录位于 git 仓库工作树内（exit `2`），把 `FMK_NEUTRALITY_HOME` 移到所有 git 仓库之外。
 
-### 快 4：生成并打开蓝图
+### 快 4：生成蓝图并一次性拍板（首选：发给 AI 走 Skill）
+- **你发给 AI 的话**：VS Code Copilot Agent 发 `/migrate-plan`；其他客户端直接发：
+  ```text
+  请按 .github/skills/migrate-plan/SKILL.md 生成迁移蓝图
+  ```
+- **AI 按 `SKILL.md` 会做什么**（按 `SKILL.md` 规范说明）：先运行 `migrate.mjs plan --mode strict-parity --strategy auto`（默认 `strict-parity` 1:1 等价模式 + `auto` 策略；产品明确允许新需求变更时才用 `--mode spec-guided`），读取 `.migrate/migration-blueprint.md` 与 `.json`，把 **3 项待确认项**集中列给你**一次性拍板**（避免迁移途中反复停下问）：
+  1. **`riskyLegacyPackages`**：标杆未安装的高风险/独有老依赖（保留兼容 / 替换为哪家 / 移除）。`fmk-demo` 本次共 7 项，其中 `react-router-dom` 在依赖替换表中标为 `NEEDS_DECISION`（标杆未检出路由库），需拍板替代路由方案。
+  2. **`cycles`**：若存在循环依赖，确认先拆哪个公共接口/常量文件（`fmk-demo` 本次为 0 处，无需拆环）。
+  3. **`componentReuseMap`**：若标杆存在同名自定义标签，高频公共组件会先标为 `REUSE_CANDIDATE`，**必须先完成 `props` / `events` / `slots` 契约核验**；仅当 `contractVerified === true` 才变 **`REUSE_EXEMPLAR_COMPONENT`** 强制复用，否则归入 **`MIGRATE_IN_WAVE_3`** 自主迁移（本次 `fmk-demo` 的 `ConfirmModal`、`StatusBadge` 因标杆未定义同名标签，直接归入 `MIGRATE_IN_WAVE_3`）。
+  AI 会把拍板结果**写回 `.migrate/migration-blueprint.json`**（获准行为变更写入 `.parity/allowed-diffs.md`），随后提示你直接发 `/migrate-execute`（或发 `请按 .github/skills/migrate-execute/SKILL.md 执行迁移`）——总控会自动搭底座，并按波次派发独立子代理逐模块迁移、对账修复与独立裁判封板。
+
+**等价底层脚本命令**（供手动执行或核对；**只跑 CLI 不会自动完成** 3 项集中拍板与写回蓝图、以及后续子代理调度）。在 `demo-app/` 执行：
 ```bash
 node .github/skills/migrate-core/scripts/migrate.mjs plan --mode strict-parity --strategy auto
 ```
 
-- **应该看到**：`✅ 双源迁移蓝图已生成 -> .migrate/migration-blueprint.md`，下方一行 `路线: react -> react | 策略: parallel-branch | 波次模块: 6 | 风险老包: 5`（`shop-app` 实跑值）。打开 `.migrate/migration-blueprint.md` 查看 Wave 0→4 波次、依赖替换表、`PATH_CONFLICT` 路径冲突与 `riskyLegacyPackages` 高风险老包——**换成什么新包由你一次性拍板，工具不替你决定**。
-- **出错怎么办**：`--mode` 常用 `strict-parity` / `spec-guided`，`--strategy` 常用 `auto` / `parallel-branch` / `in-place`（`auto` 在合适场景解析为 `parallel-branch`）；CLI **不校验取值白名单**，写错会被原样写入蓝图，请按列表填写；未知 flag（如 `--bogus`、`--help`）报 `未知参数: --...` 并以退出码 `1` 退出（按源码核对）。两个 CLI 都没有 `--help`，**不带参数运行**可打印全部子命令（退出码 `0`）。
+- **脚本真实 stdout**（本次干净重跑真实 **stdout** 两行，stderr 为空）：
+  ```text
+  ✅ 双源迁移蓝图已生成 -> .migrate/migration-blueprint.md
+     路线: react -> openwc | 策略: parallel-branch | 波次模块: 9 | 风险老包: 7
+  ```
+  打开 `.migrate/migration-blueprint.md`，可核对本次重跑生成的关键蓝图内容：
+  - **路线与波次**：`react -> openwc` / `parallel-branch` / `strict-parity`，Wave 0→4 共 **9 个模块**（W0 `constants-tickets`/`utils-ticketutils` → W1 `auth-session`/`api-client` → W2 `store-tickets` → W3 `comp-confirmmodal`/`comp-statusbadge` → W4 `pages-tickets`/`app-entry`），循环依赖 0、路径冲突 0。
+  - **依赖替换表**：`moment` → **`dayjs`**、`redux` / `react-redux` → **`@lit/context`**、`webpack` → **`vite`**（均为 `REPLACE`）；`react-router-dom` 因标杆未检出路由库而标为 **`NEEDS_DECISION`**。可继承标杆 AI 资产 `.github/copilot-instructions.md` 也会写入蓝图。
+  - **`riskyLegacyPackages`（7 项高风险老包）**：`react`、`react-dom`、`react-router-dom`、`@babel/core`、`@babel/preset-env`、`@babel/preset-react`、`jest`——**换成什么或是否保留由你一次性拍板，工具不替你决定**。
+  - **组件复用映射（2 项）**：`ConfirmModal`、`StatusBadge`（各 2 处引用）因标杆未定义同名标签，蓝图直接标记为 `MIGRATE_IN_WAVE_3`（自主迁移，未触发 `REUSE_CANDIDATE`）。
+- **出错怎么办**：`--mode` 常用 `strict-parity` / `spec-guided`，`--strategy` 常用 `auto` / `parallel-branch` / `in-place`（`auto` 在本场景解析为 `parallel-branch`）；CLI **不校验取值白名单**，写错会被原样写入蓝图，请按列表填写；未知 flag（如 `--bogus`、`--help`）报 `未知参数: --...` 并以退出码 `1` 退出（按源码核对）。两个 CLI 都没有 `--help`，**不带参数运行**可打印全部子命令（退出码 `0`）。
+
+**想继续把这 9 个模块真正迁完**：直接照 [`Torres7707/fmk-demo` README](https://github.com/Torres7707/fmk-demo) 的「后续迁移主线指引」（含步骤 4~8 概览并回链本文），或直接接本文主线 [步骤 4~8](#步骤-4搭好新底座并登记)（注意主线文字与输出示例来自 `shop-app` 历史同栈走查，套到 `fmk-demo` 时目录用 `demo-app/`、标杆用 `../exemplar-ref`、路线为 `react -> openwc`）。
+
+**换成你自己的项目怎么替换**：把快 1~快 4 里的目标项目目录 `demo-app/`、老分支 worktree `../legacy-ref`、标杆目录 `../exemplar-ref` 分别换成你自己的目标新项目路径、老分支 worktree 路径和标杆目录路径（暂无独立标杆可把 `probe-exemplar` 的 `--dir` 写成 `.`），`git worktree add` 的分支名 `legacy` / `exemplar` 换成你自己的分支名即可；若新项目原本没有 `test.include` 配置，记得按主线步骤 2 限定单测范围。
 
 ---
 
 ## 全生命周期主线（步骤 0~8）
-主线合并「6 步 AI 指令」与「8 步手工 CLI」：可发 `/slash` 让 AI 按手册执行，也可手工跑 CLI。示例 `shop-app` 同仓库两条分支：`legacy`（React 16 + Redux + Webpack 4）与 `main`（React 18 + TS + Vite）；除特别说明外命令都在 `shop-app/` 根目录执行。
+本节步骤 0~8 是「**手工 CLI / 逐步核对路线**」，便于理解底层机制或逐条排错；日常实际迁移推荐走下方对照表「在 AI 助手里发」列的 `/migrate-*`、`/parity-*` Skill 触发路线，由 AI 按手册自动调度子代理和脚本，不必自己手工敲 `node`。
+
+**示例目录口径（避免混淆）**：下文步骤 0~8 与[完整示例](#完整示例同一个仓库的老分支--新分支)沿用此前 6 模块同栈实跑项目 **`shop-app`** 的记录（`shop-app/` 并非 clone 套件后自动存在的目录），其中 `legacy` 为 React 16 + Redux + Webpack 4、`main` 为 React 18 + TS + Vite；除特别说明外命令都在 `shop-app/` 根目录执行。想零准备直接动手，请使用上方基于官方演练仓库 `Torres7707/fmk-demo`（目录为 `demo-app/`、`../exemplar-ref`）的 [3 分钟体验路径](#3-分钟体验路径)。
 
 | 阶段 | 在 AI 助手里发 | 对应主线 / 手工 CLI | 作用与关键产物 |
 | --- | --- | --- | --- |
@@ -128,7 +251,7 @@ node .github/skills/migrate-core/scripts/migrate.mjs plan --mode strict-parity -
 ```bash
 node --version   # 本次走查在 Node v26 / npm 11 上验证；最低支持版本未在本次验证
 git --version
-git clone <本仓库地址> frontend-migration-kit
+git clone https://github.com/Torres7707/frontend-migration-kit.git frontend-migration-kit
 # 已装好套件后，不带参数打印完整子命令列表（已验证）：
 node .github/skills/migrate-core/scripts/migrate.mjs && node .github/skills/migrate-core/scripts/parity.mjs
 ```
@@ -138,12 +261,12 @@ node .github/skills/migrate-core/scripts/migrate.mjs && node .github/skills/migr
 - **TypeScript 与依赖边界**：套件根 `package.json` 仅供自测，复制进业务仓库的 `.github/` 100% 零第三方运行时依赖。AST 扫描依赖目标项目的 `typescript`（先 `npm install`，确保本地 `node_modules/typescript` 可用）；装在别处时设 `PARITY_TS_PATH=<typescript 模块路径>`（查找顺序：`PARITY_TS_PATH` → cwd `package.json` → 附加目录 → 脚本自身；找不到 exit 1，按源码核对），勿把个人绝对路径写进仓库文件。
 
 ### 步骤 1：准备老代码和新代码
-**做什么**：把新分支检出成目标新项目，把老分支挂成**同级**的只读参考目录。 **在哪执行**：仓库所在目录（示例里的 `workspace/`）。目录与仓库内外位置关系如下（`../parity-e2e` 与 `~/.frontend-migration-kit` 都在业务仓库之外，`~` 即你的主目录 `<homedir>`）：
+**做什么**：把新分支检出成目标新项目，把老分支挂成**同级**的只读参考目录。 **在哪执行**：仓库所在目录（示例里的 `workspace/`）。下面目录树与 Mermaid 图中的 `shop-app/`、`exemplar-app/` 是主线历史示例命名——在上方 `fmk-demo` 快路径演练中分别对应 `demo-app/`、`exemplar-ref/`（两者指代同一类角色，不要当成两套必须同时存在的目录）。目录与仓库内外位置关系如下（`../parity-e2e` 与 `~/.frontend-migration-kit` 都在业务仓库之外，`~` 即你的主目录 `<homedir>`）：
 ```text
 workspace/
-├── shop-app/        # 目标新项目（main 分支）—— 后面所有命令都在这里执行
+├── shop-app/        # 主线历史示例的目标新项目（main 分支；fmk-demo 演练对应 demo-app/）—— 后面所有命令都在这里执行
 ├── legacy-ref/      # 老分支只读参考目录（legacy 分支的 worktree）
-├── exemplar-app/    # 可选：标杆新项目
+├── exemplar-app/    # 主线通用标杆示例目录（可选；fmk-demo 演练对应 exemplar-ref/）
 ├── frontend-migration-kit/  # 本套件 clone（复制 .github/ 的来源）
 └── parity-e2e/      # e2e-init 默认创建的仓库外黑盒对拍目录（../parity-e2e）
 ~/.frontend-migration-kit/   # 业务仓库之外的内部名称清单目录（与 workspace 同级或任意非 git 目录）
@@ -151,9 +274,9 @@ workspace/
 ```mermaid
 flowchart LR
     subgraph WS["workspace/（同级目录）"]
-        T["shop-app/（目标新项目 main）"]
+        T["shop-app/（主线示例目标新项目 main；fmk-demo 为 demo-app/）"]
         K["frontend-migration-kit/（套件 clone）"]
-        E["exemplar-app/（可选标杆）"]
+        E["exemplar-app/（主线通用标杆示例；fmk-demo 为 exemplar-ref/）"]
         L["../legacy-ref/（老分支只读 worktree）"]
         PE["../parity-e2e/（仓库外黑盒对拍）"]
     end
@@ -288,7 +411,7 @@ node .github/skills/migrate-core/scripts/migrate.mjs plan --mode strict-parity -
 
   位于主目录外时前缀为 `❌ FMK_NEUTRALITY_HOME 指向的目录位于 git 仓库工作树内……`。
 - `.migrate/exemplar-playbook.md` 里写「未自动匹配到样板文件」→ 标杆是空骨架，见步骤 1 的说明。
-- 上面「应该看到」的输出节选来自 `--dir .`（目标新项目自身当标杆）；**用 `../exemplar-app` 这个推荐姿势未在本次验证**。
+- 上面本节「应该看到」的 `shop-app` 输出节选来自 `--dir .`（目标新项目自身当标杆，老项目探测与 `plan` 同理）；而独立外部标杆推荐姿势（`probe-exemplar --dir ../exemplar-ref`）已在上方 `fmk-demo` 3 分钟体验路径中实跑验证（命中 `goldenSnippets` 与自定义基类 `BaseElement`）。
 
 打开 `.migrate/migration-blueprint.md`：**`riskyLegacyPackages` 由你一次性拍板**（换新包还是保留）。蓝图另含依赖映射（`redux`→`@reduxjs/toolkit`、`moment`→`dayjs`、`enzyme`/`@vue/test-utils`→`@web/test-runner`、`webpack`→`vite` 等）、`PATH_CONFLICT`（同名 `.jsx`/`.tsx` 映射冲突）与 `componentReuseMap`（按源码/单测核对）；重跑 `plan` 保留 `contractVerified: true` 项，老分支已消失的模块归档到 `state.json` 的 `orphanedModules`。
 
@@ -568,7 +691,7 @@ sh: webpack-dev-server: command not found
 ---
 
 ## 完整示例：同一个仓库的老分支 → 新分支
-下面是一次真实走查的完整链路（示例项目 `shop-app`，6 个模块全部封板，**实跑走查已验证**；其中标「按源码核对」的补充说明除外）。命令与输出都是实际结果节选，你把分支名换成自己的即可。`.gitignore` 与主线步骤 2 完全相同（此处不再重复 26 行代码块，直接用步骤 2 的精细版本）。
+下面是一次真实历史走查的完整链路（示例项目 `shop-app`，`legacy` React 16 → `main` React 18 **同栈**迁移，6 个模块全部封板，**实跑走查已验证**；其中标「按源码核对」的补充说明除外）。它与上方 `Torres7707/fmk-demo` 演练（`legacy` React 16 → `main` Open-WC / Lit 3 **跨栈**迁移，9 个模块、独立标杆分支 `exemplar`）是**两个不同的实测示例**，目录、技术栈与输出数字不要混用。命令与输出都是 `shop-app` 实际结果节选，你把分支名换成自己的即可。`.gitignore` 与主线步骤 2 完全相同（此处不再重复 26 行代码块，直接用步骤 2 的精细版本）。
 ```bash
 # 同仓库准备新分支与老分支，再装套件：
 cd shop-app && git checkout main && cd ..            # 新分支：Vite + React 18 + TS + Vitest 骨架
@@ -728,9 +851,9 @@ node .github/skills/migrate-core/scripts/parity.mjs report
 
 | 词 | 含义 |
 | --- | --- |
-| **标杆（exemplar）** | 一个**已经用新栈写过真实业务**的项目，AI 从它身上学写法样板（`goldenSnippets`）与可继承的 `.github/skills/`。示例里放在 `../exemplar-app` |
+| **标杆（exemplar）** | 一个**已经用新栈写过真实业务**的项目，AI 从它身上学写法样板（`goldenSnippets`）与可继承的 `.github/skills/`。快路径放在 `../exemplar-ref`（`exemplar-ref/`），主线历史示例放在 `../exemplar-app`（`exemplar-app/`） |
 | **老项目参考目录** | 老分支代码的**独立只读目录**，默认 `../legacy-ref`（工具要求它在目标新项目之外） |
-| **目标新项目** | 你要把老逻辑迁进去的新分支工作目录，本文示例是 `shop-app/`（`main` 分支） |
+| **目标新项目** | 你要把老逻辑迁进去的新分支工作目录：快路径（`fmk-demo`）是 `demo-app/`（`main` 分支），主线历史示例是 `shop-app/`（`main` 分支） |
 | **模块（module）** | 对账的最小单位：一组老路径 `oldPaths` 对应一组新路径 `newPaths` |
 | **波次（Wave 0→4）** | 按依赖拓扑切出的迁移顺序：Wave 0 常量/工具 → 1 HTTP/鉴权 → 2 状态/服务 → 3 公共组件 → 4 页面/路由 |
 | **底座（bootstrap）** | 新项目的最小可编译骨架：`typecheck` + 单测 + `build` 全绿并已提交 |
@@ -877,21 +1000,29 @@ npm run typecheck # scripts/typecheck-repo.mjs：parity-e2e.spec.ts 类型校验
 
 ### 本文档的验证状态
 什么时候看这里：判断 README 里某条命令、平台、技术栈或流程是「已经实跑验证过」还是「只核对了源码/尚未触发」，避免把未验证能力当成已承诺结果。
-**已验证**（`shop-app` 实跑走查真实跑过）：示例规模 React 16 → React 18 同栈路线下 6 个模块全部迁完并封板。本文命令与输出均在 **bash** 下实跑验证（Windows 未在本次验证，见下）。两个 CLI 的子命令清单与下列子命令的用法已实跑：
+**已验证**：本文标「实跑走查已验证」的命令与脚本输出均在 **bash** 下实跑验证（Windows / Linux 未在本次验证，见下；其余按 `SKILL.md` 规范或源码/单测核对的条目均已单独标明），共有两条端到端实跑链路：
 
-- **`migrate.mjs`**：`probe-exemplar` / `probe-legacy` / `plan` / `status` / `wave-next` / `start-migrate` / `codemod` / `mark-migrated` / `bootstrap-done` / `guard-commit`（干净通过、`--json`、暂存与工作区拦截 exit `2`、git 不可用 fail-closed exit `3`）/ `report`。
-- **`parity.mjs`**：`init` / `verify-map`（含 `--strict-new`）/ `next` / `status` / `audit` / `diagnose` / `verify-diagnosis` / `start-fix` / `mark-fixed` / `recheck` / `run-tests` / `mark-verified` / `reopen`（真实打回 1 次）/ `dirty-check` / `report` / `unblock-plan`（返回 0 阻塞）/ `preflight`（0 HIGH / 0 MEDIUM）/ `e2e-init` / `e2e-run`（只验证到「老服务起不来 → 退出码 4」）。
+- **官方演练仓库 [`Torres7707/fmk-demo`](https://github.com/Torres7707/fmk-demo)（React 16 → Open-WC / Lit 3，9 模块跨栈）**：
+  - 3 分钟轻路径已在干净临时目录重跑（隔离 `FMK_NEUTRALITY_HOME`）：普通默认分支 clone、直接以本地分支名 `legacy` / `exemplar` 挂双 worktree（`legacy-ref` / `exemplar-ref`）、套件复制与 `.gitignore` 追加后 `npm install`（`package-lock.json` 未变）→ 显式 `git add` → `guard-commit` → 本地 commit（工作区干净）。
+  - 独立标杆 `probe-exemplar --dir ../exemplar-ref`：路线识别 `openwc` / Vite / `web-test-runner` / 标签前缀 `demo-`（6 个自定义标签），命中 7 类角色共 **11 条** `goldenSnippets`，识别自定义基类 **`BaseElement`** 与可继承 AI 资产 **`.github/copilot-instructions.md`**。
+  - `probe-legacy --dir ../legacy-ref`：**15 文件 / 9 模块 / 0 循环依赖**、**2 个高频复用组件**（`ConfirmModal`、`StatusBadge`）。
+  - `plan --mode strict-parity --strategy auto`：路线 **`react -> openwc`**、`parallel-branch`、9 波次模块、**7 个风险老包**；依赖映射含 `moment -> dayjs`、`redux`/`react-redux -> @lit/context`、`webpack -> vite`，`react-router-dom` 为 `NEEDS_DECISION`。
+  - 完整迁移走查（在临时目录完成，未污染远端分支）：Wave 0→4 共 **9/9 模块 VERIFIED**（全部由独立裁判子代理按 `worker-recheck.md` 执行 `recheck` / `run-tests` / `mark-verified` 封板）；`verify-map` 与 `verify-map --strict-new` 均为 **15/15（100%）**；累计核销 **1 处 `MISSING`、2 处 `EXTRA`**；独立裁判真实打回并推动修复 **3 处 Lit 缺陷**（`&&` 渲染 `"false"` 字面量、`@property` 默认值条件误触发、store 覆写未保存表单输入）；`preflight --stack openwc` 为 **HIGH: 0 / MEDIUM: 0**，Vitest **20/20** 通过、Vite build 通过。
+  - 注：上文「3 分钟体验路径」快 3、快 4 中 Skill 触发后的 AI 子代理精读补写 playbook 与三项集中拍板写回为**按对应 `SKILL.md` 规范说明**，各家编辑器内点击加载 prompt/skill 的界面路径未实测。
+- **历史同栈示例 `shop-app`（React 16 → React 18，6 模块同栈）**：6 个模块全部迁完并封板。两个 CLI 的子命令清单与下列子命令的用法已在实跑中验证：
+  - **`migrate.mjs`**：`probe-exemplar` / `probe-legacy` / `plan` / `status` / `wave-next` / `start-migrate` / `codemod` / `mark-migrated` / `bootstrap-done` / `guard-commit`（干净通过、`--json`、暂存与工作区拦截 exit `2`、git 不可用 fail-closed exit `3`）/ `report`。
+  - **`parity.mjs`**：`init` / `verify-map`（含 `--strict-new`）/ `next` / `status` / `audit` / `diagnose` / `verify-diagnosis` / `start-fix` / `mark-fixed` / `recheck` / `run-tests` / `mark-verified` / `reopen`（真实打回 1 次）/ `dirty-check` / `report` / `unblock-plan`（返回 0 阻塞）/ `preflight`（0 HIGH / 0 MEDIUM）/ `e2e-init` / `e2e-run`（只验证到「老服务起不来 → 退出码 4」）。
 - **内部名称清单 stderr 提示**：人工模式主目录与 `FMK_NEUTRALITY_HOME` 位于主目录外、`--json` 模式、同名新增 `0` 条 / 不同名新增 `1` 条，以及 `FMK_NEUTRALITY_HOME` 指向仓库内 exit `2` 拦截。
 
-其余标「按源码/单测核对」的细节（两个 CLI 全量子命令清单、退出码分支、`init` 合并语义、`bootstrap-fail` 第 2 次才 `BLOCKED`、`reopen` 第 3 次永久隔离、`e2e-run` 退出码 `0~5`、`preflight` 14 条规则 ID、清单边界与守卫规则）均已对照 `.github/skills/migrate-core/scripts/` 源码与 `tests/*.test.mjs` 逐项确认，但不在原 `shop-app` 6 模块实跑链路内。
+其余标「按源码/单测核对」的细节（两个 CLI 全量子命令清单、退出码分支、`init` 合并语义、`bootstrap-fail` 第 2 次才 `BLOCKED`、`reopen` 第 3 次永久隔离、`e2e-run` 退出码 `0~5`、`preflight` 14 条规则 ID、清单边界与守卫规则）均已对照 `.github/skills/migrate-core/scripts/` 源码与 `tests/*.test.mjs` 逐项确认，但不在这两条实跑链路内。
 **未在本次验证**（不要当成本文已经替你验过）：
-- `parity.mjs e2e-run` 的 record / verify / 登录态采集全链路（需要可启动的老新服务 + 真实登录）。
+- `parity.mjs e2e-run` 的真实登录与 record / verify 录放全链路（需要可启动的老新服务 + 真实登录；上文录老分支 P0 金标准仅为可选项提醒）。
 - 各家 AI 编程助手界面里加载 `.github/prompts/*.prompt.md` 或 `.github/skills/*/SKILL.md` 的具体点击路径。
-- `/parity-unblock` 的真实清障流程（本次 `unblock-plan` 返回 0 个阻塞模块）。
-- Windows 环境；Vue / Open-WC 栈的迁移（本次只验证了 React → React）。
-- `parity.mjs` 的 `quarantine` / `restore-patch` / `retry` / `sync-legacy` / `adopt` / `init --round1-fixed`，以及 `migrate.mjs` 的 `block-module` / `bootstrap-fail`（子命令存在，且多数已由单测覆盖，但本次 `shop-app` 走查没有触发它们的真实业务场景）。
-- `parity.mjs preflight` 修复 HIGH / MEDIUM 隐患的流程（本次扫描结果为 0 条 HIGH / MEDIUM）。
-- 最低 Node 版本要求，以及 `probe-exemplar --dir ../exemplar-app` 使用独立外部标杆的推荐姿势（本次探测输出节选用的是 `--dir .`）。
+- `/parity-unblock` 的真实清障流程（走查中 `unblock-plan` 返回 0 个阻塞模块）。
+- Windows / Linux 环境；**Vue → Open-WC** 实栈迁移（已实跑验证的是 React 16 → Open-WC 跨栈与 React 16 → React 18 同栈）。
+- `parity.mjs` 的 `quarantine` / `restore-patch` / `retry` / `sync-legacy` / `adopt` / `init --round1-fixed`，以及 `migrate.mjs` 的 `block-module` / `bootstrap-fail`（子命令存在，且多数已由单测覆盖，但走查没有触发它们的真实业务场景）。
+- `parity.mjs preflight` 修复 HIGH / MEDIUM 隐患的流程（两次走查扫描结果均为 0 条 HIGH / MEDIUM）。
+- 最低 Node 版本要求（实跑环境为 Node v26 / npm 11）。
 
 ## License
 [MIT](./LICENSE)
