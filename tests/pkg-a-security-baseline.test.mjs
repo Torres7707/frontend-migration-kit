@@ -162,9 +162,13 @@ test('allowList regexes allow safe migration, parity, test, and git commands', (
     'git diff HEAD -- src/a.ts',
     'git log -n 5 --oneline',
     'git add src/a.ts src/b.test.ts',
+    'git add .github/foo.md',
     'git add .gitignore .github/copilot-instructions.md',
     "git commit -m 'fix: align legacy behavior'",
-    "git commit -m 'fix: clean up button state'",
+    'git commit -m "fix: clean up button state"',
+    "git commit -m 'title' -m 'body'",
+    "git commit --message='fix: title' --message \"body\"",
+    "node .github/skills/migrate-core/scripts/parity.mjs run-tests mod1 --cmd='npx vitest run a.test.ts'",
     "git commit -m 'fix: no issue'",
     ...migrateSubcommands.map((cmd) => `node .github/skills/migrate-core/scripts/migrate.mjs ${cmd}`),
     ...paritySubcommands.map((cmd) => `node .github/skills/migrate-core/scripts/parity.mjs ${cmd}`)
@@ -192,7 +196,19 @@ test('allowList regexes reject dangerous git flags, unknown subcommands, and she
     'git add -vA',
     'git add src/a.ts .',
     'git add src/a.ts ./',
+    'git add \\.',
+    'git add \\*',
+    'git add "--all"',
+    'git add --pathspec-from-file=list',
+    'git add :/',
     "git commit --no-verify -m 'x'",
+    'git commit "--no-verify" -m x',
+    'git commit --no\\-verify -m x',
+    'git commit -c HEAD',
+    'git commit --pathspec-from-file=list',
+    'git commit -am x',
+    'git commit --all -m x',
+    'git commit -m\nwhoami',
     "git commit -nm 'x'",
     "git commit -n -m 'x'",
     "git commit -anm 'x'",
@@ -204,6 +220,16 @@ test('allowList regexes reject dangerous git flags, unknown subcommands, and she
     'node .github/skills/migrate-core/scripts/parity.mjs unknown-cmd',
     'node .github/skills/migrate-core/scripts/migrate.mjs unknown-cmd',
     'npx jest --findRelatedTests a.ts | sh',
+    'npx jest --passWithNoTests',
+    'npx jest --passWithNoTests=true',
+    'npx jest "--passWithNoTests"',
+    "npx jest '--passWithNoTests'",
+    'npx jest --pass-with-no-tests',
+    'npx jest --pass\\WithNoTests',
+    'npx vitest related --run a.ts --passWithNoTests',
+    'npx vitest related --run a.ts --passWithNoTests=true',
+    "node .github/skills/migrate-core/scripts/parity.mjs run-tests mod1 --cmd 'npx jest --passWithNoTests'",
+    'node .github/skills/migrate-core/scripts/parity.mjs run-tests mod1 --cmd "npx jest --passWithNoTests=true"',
     'npx vitest run a.test.ts $(whoami)',
     'npx web-test-runner `id`',
     'npx tsc --noEmit && git push',
@@ -213,6 +239,40 @@ test('allowList regexes reject dangerous git flags, unknown subcommands, and she
 
   for (const cmd of mustReject) {
     assert.equal(isAllowed(cmd), false, `Expected REJECT for: ${JSON.stringify(cmd)}`);
+  }
+});
+
+test('every allowList regex executes in strictly linear time (< 100ms on 20,000-space inputs)', () => {
+  const { allowList } = loadAllowList();
+  const compiled = compileAllowList(allowList);
+
+  const inputs = [
+    'git add' + ' '.repeat(20000) + 'x',
+    'git add' + ' '.repeat(20000) + '!',
+    'git commit' + ' '.repeat(20000) + '-m x',
+    'git commit' + ' '.repeat(20000) + ';',
+    'git status' + ' '.repeat(20000) + '--short',
+    'git status' + ' '.repeat(20000) + ';',
+    'npx jest' + ' '.repeat(20000) + 'a.test.ts',
+    'npx jest' + ' '.repeat(20000) + '--passWithNoTests',
+    'npx jest' + ' '.repeat(20000) + ';',
+    'npx jest ' + 'passWithNoTest'.repeat(1500),
+    'node .github/skills/migrate-core/scripts/parity.mjs run-tests' + ' '.repeat(20000) + 'mod1',
+    'node .github/skills/migrate-core/scripts/parity.mjs run-tests' + ' '.repeat(20000) + ';',
+    'node .github/skills/migrate-core/scripts/migrate.mjs status' + ' '.repeat(20000) + '--json',
+    'node .github/skills/migrate-core/scripts/migrate.mjs status' + ' '.repeat(20000) + ';'
+  ];
+
+  for (const { pattern, re } of compiled) {
+    for (const input of inputs) {
+      const t0 = performance.now();
+      re.test(input);
+      const elapsedMs = performance.now() - t0;
+      assert.ok(
+        elapsedMs < 100,
+        `Regex ${pattern} took ${elapsedMs.toFixed(1)}ms on input length ${input.length} (prefix: ${JSON.stringify(input.slice(0, 40))})`
+      );
+    }
   }
 });
 
