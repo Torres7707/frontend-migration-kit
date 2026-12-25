@@ -6,16 +6,25 @@
 1. 读取 `.migrate/exemplar-profile.json` 与 `.migrate/migration-blueprint.json`：
    - 对齐目标 `package.json`（构建工具、框架、TS、状态库、路由、单测框架 `@web/test-runner` / `Vitest` / `Jest`，不引入标杆没有的多余包，且不安装 Playwright 到业务仓库）；
    - 复制/适配标杆的基础配置文件（`tsconfig.json`、`vite.config.*` / 构建配置、`web-test-runner.config.*` / 测试配置、Lint/样式入口与主题 token）；
-   - **自动继承标杆 AI 资产**：若 `inheritedAiAssets` 非空（如标杆自己的 `.github/skills/*`、`copilot-instructions.md`），在不覆盖 `frontend-migration-kit` 核心技能的前提下同步引入并供后续迁移子代理复用。
+   - **安装项目依赖**：在目标新项目运行 `npm install`（或标杆对应的包管理器安装命令），确保 `typescript` 等开发依赖已就绪；若 AST 校验时 `typescript` 位于其他位置，提醒通过 `PARITY_TS_PATH` 环境变量指定（严禁将个人路径写入仓库文件）。
+   - **安全合并标杆 AI 资产（`stack.existingAiAssets`）**：
+     - 若标杆包含自有 `.github/skills/*`，在不覆盖 `frontend-migration-kit` 核心技能的前提下同步引入；
+     - 若标杆包含 `.github/copilot-instructions.md`，**严禁整文件覆盖本套件的六条红线（`## 六条红线`）**！仅将其约定追加至现有 `.github/copilot-instructions.md` 末尾的 `## Inherited Exemplar Conventions` 小节下。
 2. 创建最小占位壳（入口 `index.html`/`src/main.*`、基础路由壳、鉴权/HTTP 初始化占位、1 个最小冒烟单测）。
-3. 门禁验证（必须全部通过）：
-   - 类型检查：`npx tsc --noEmit`（如有 TS）；
-   - 测试：`npx web-test-runner` / `npx vitest run` / `npx jest` 冒烟通过；
-   - 构建：`npm run build` 通过。
+3. 门禁验证（必须全部通过，优先遵从 `config.typecheckCmd` / `exemplar.stack.typecheckCmd`）：
+   - 类型检查：运行 `typecheckCmd`（如 `npx tsc --noEmit`，有 TS 时必须通过）；
+   - 测试：`npx web-test-runner <smokeTest>` / `npx vitest run` / `npx jest` 冒烟通过（实际通过测试数 > 0）；
+   - 构建：`npm run build`（若已配置）通过。
 4. 显式 `git add` 底座文件（严禁 `git add .`），按仓库规范本地 commit（严禁 `--no-verify`、严禁 `git push`），若 `commit-msg` hook 鉴权失败立即返回 `STATUS: AUTH_BLOCKED`。
 5. 执行登记：
-   ```bash
-   node .github/skills/migrate-core/scripts/migrate.mjs bootstrap-done
-   ```
+   - 成功时运行：
+     ```bash
+     node .github/skills/migrate-core/scripts/migrate.mjs bootstrap-done
+     ```
+   - 若因外部依赖/编译/环境硬阻塞无法通过门禁，运行：
+     ```bash
+     node .github/skills/migrate-core/scripts/migrate.mjs bootstrap-fail --reason '<具体报错>'
+     ```
+     并返回 `STATUS: BLOCKED`。
 
 返回首行必须为 `STATUS: DONE`、`STATUS: BLOCKED` 或 `STATUS: AUTH_BLOCKED`。

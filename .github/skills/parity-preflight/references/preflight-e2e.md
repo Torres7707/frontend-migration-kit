@@ -3,7 +3,8 @@
 本任务目标：在不修改业务仓库源码和 `package.json`（也不修改 `../legacy-ref/**`）的前提下，核对完善项目鉴权画像 `.parity/e2e-auth-profile.json`，并为 `../parity-e2e/parity-e2e.spec.ts` 生成 **5~10 条覆盖核心第 1 层主流程的语义操作用例**。
 
 ## 执行步骤
-1. 读取自动生成的 `.parity/e2e-auth-profile.json`、`.parity/modules.json`（第 1 层核心页面）、`.parity/project-rules.json`（API 前缀），以及项目真实的路由守卫、登录/SSO 拦截器、`vite.config.*` / `webpack.config.*`：
+1. 读取自动生成的 `.parity/e2e-auth-profile.json`、`.parity/modules.json`（第 1 层核心页面）、`.parity/project-rules.json`（API 前缀与自定义认证路由），以及项目真实的路由守卫、登录/SSO 拦截器、`vite.config.*` / `webpack.config.*`：
+   - **自定义 SSO/登录路由配置**：`v1.1.0` 已移除硬编码的特定项目登录路径；若项目使用自定义 SSO/登录入口，请先在 `.parity/project-rules.json` 的 **`authRoutePatterns`** 数组显式登记（如 `["/custom-sso-entry", "/login"]`），再重跑 `parity.mjs e2e-init` 确保自动识别生效；
    - 核实并按需补充 `.parity/e2e-auth-profile.json` 中的 `mechanisms`、`authRoutes`、`customAuthRoutes`、`loginHosts`、`sessionStorageKeys`、`localStorageKeys`、`readySelector`（如登录后主框架必定出现的选择器 `'main, [role="main"]'`）与 `devProxyPrefixes`；
    - **安全红线**：严禁读取 `.env*` 明文密钥，严禁把任何密码、token 值或密钥写入文件。
 2. 编辑 `../parity-e2e/parity-e2e.spec.ts`（注意：保留文件顶部环境变量、跨端口 `localStorage`/`sessionStorage` 同步、登录跳回检测 `PARITY_AUTH_EXPIRED`、`freezeDeterminism`、`captureSemanticSnapshot` 降级逻辑与 `runWithCapture` 辅助函数，**不要删掉现有辅助逻辑**）：
@@ -17,5 +18,5 @@
 
 ## 返回格式（不超过 6 行）
 列出：
-- 确认的鉴权方式（`mechanisms`、`readySelector` 与是否需要交互登录）
+- 确认的鉴权方式（`mechanisms`、`authRoutePatterns`、`readySelector` 与是否需要交互登录）
 - 已写入 `../parity-e2e/parity-e2e.spec.ts` 的 P0 用例名与对应路由

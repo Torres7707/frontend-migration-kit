@@ -23,7 +23,7 @@
 ### 情况 B：`SHARED_TEST_OR_TYPE`（无补丁、受模块外单测或共享类型拖累）
 1. 运行 `node .github/skills/migrate-core/scripts/parity.mjs start-fix <模块名>`。
 2. 先核查当前代码与最近提交是否已经包含该模块 `.parity/<模块名>-diagnosis.md` 中的全部修复，并运行本模块定向单测与之前报错的关联单测：
-   - 若全部已对齐且测试全绿，无需强造空提交，直接执行步骤 3（`mark-fixed`）；
+   - 若全部已对齐且验证测试通过数 > 0，无需强造空提交，直接执行步骤 3（`mark-fixed`）；
    - 若仍有漏修或残留失败，精准补齐后进入提交门禁。
 
 ### 情况 C：`DEEP_LOGIC`（无补丁的复杂业务逻辑/异步回调竞态硬骨头）
@@ -33,14 +33,19 @@
 
 ## 门禁校验与提交（3 种情况共用）
 1. 依次运行以下 3 项校验（以 `.parity/config.json` 为准）：
-   - 类型检查：`npx tsc --noEmit`（退出码为 0）；
-   - **定向关联单测（严禁在单模块阶段跑不带过滤的全量测试）**：
+   - 类型检查：运行 **`config.typecheckCmd`**（如有 TS，如 `npx tsc --noEmit`，退出码为 0）；
+   - **定向关联单测（严禁在单模块阶段跑不带过滤的全量测试，必须核验实际通过测试数 > 0）**：
+     优先调用：
+     ```bash
+     node .github/skills/migrate-core/scripts/parity.mjs run-tests <模块名>
+     ```
+     对应各栈底层定向命令：
      - Open-WC：`npx web-test-runner <本模块对应测试文件...>`；
-     - Jest：`npx jest --findRelatedTests <本模块改动及新增文件...> --passWithNoTests`（以及本模块直接对应的 `*.test.*`）；
-     - Vitest：`npx vitest related --run <本模块改动及新增文件...> --passWithNoTests`（以及本模块直接对应的 `*.test.*`）；
-     - 若本模块无关联测试且 `--passWithNoTests` 退出码为 0，即视为单测门禁通过；
-   - 构建校验：`npm run build`（若项目配置了 build 脚本）通过。
-   - **防连坐铁律**：若某个失败测试文件既不在本模块 `newPaths` 内、也未引用本模块改动文件（属于全库无关的历史遗留红灯套件或 `KNOWN_UNRELATED_FAILURES`），**严禁因此将本模块 `quarantine` 标为 `BLOCKED`**！只须确保本模块关联测试、`tsc --noEmit` 与 `npm run build` 通过后正常提交并 `mark-fixed`，在返回摘要里备注该无关失败文件名即可。
+     - Jest：`npx jest --findRelatedTests <本模块改动及新增文件...>`（以及本模块直接对应的 `*.test.*`）；
+     - Vitest：`npx vitest related --run <本模块改动及新增文件...>`（以及本模块直接对应的 `*.test.*`）；
+     - 若本模块尚无任何可执行的关联测试，先补齐最小回归单测直至实际通过数 > 0。
+   - 构建校验：运行 `config.buildCmd`（如 `npm run build`，若项目配置了 build 脚本）通过。
+   - **防连坐铁律**：若某个失败测试文件既不在本模块 `newPaths` 内、也未引用本模块改动文件（属于全库无关的历史遗留红灯套件或 `KNOWN_UNRELATED_FAILURES`），**严禁因此将本模块 `quarantine` 标为 `BLOCKED`**！只须确保本模块关联测试、`config.typecheckCmd` 与 `config.buildCmd` 通过后正常提交并 `mark-fixed`，在返回摘要里备注该无关失败文件名即可。
 2. **仅当本模块自身存在无法解决的物理硬阻塞，或本模块自身门禁连续修复 2 次仍失败时**：
    严禁强行提交脏代码！立即执行：
    ```bash
@@ -62,4 +67,4 @@
 
 最后返回 4 行内摘要，**首行必须为固定状态码**：
 - `STATUS: FIXED`、`STATUS: BLOCKED` 或 `STATUS: AUTH_BLOCKED`
-- commit hash（如有）、单测结果与备注（如无关历史红灯文件名）
+- commit hash（如有）、实际通过单测数与备注（如无关历史红灯文件名）

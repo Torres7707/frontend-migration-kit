@@ -14,5 +14,5 @@ description: 比对标杆新项目画像与老项目依赖 DAG 画像，生成�
 3. 重点核查并向用户**一次性集中确认**以下 3 项（避免迁移途中反复停下问）：
    - `riskyLegacyPackages`：标杆新项目未安装的高风险/独有老依赖（保留兼容 / 替换为哪家 / 移除）；
    - `cycles`：若存在循环依赖，确认先拆哪个公共接口/常量文件；
-   - `componentReuseMap`：高频公共组件是否直接复用标杆自定义元素标签（`<prefix-*>`），其余在 Wave 3 集中迁移。
+   - `componentReuseMap`：标为 **`REUSE_CANDIDATE`** 的高频公共组件**必须先完成 `props` / `events` / `slots` 契约核验**；仅当 `contractVerified === true` 时才标记为 **`REUSE_EXEMPLAR_COMPONENT`** 强制复用，否则归入 `MIGRATE_IN_WAVE_3` 自主迁移。
 4. 将用户拍板结果写入 `.migrate/migration-blueprint.json`（及任何获准行为变更写入 `.parity/allowed-diffs.md`），提示下一步直接发 `/migrate-execute` 开始自动搭底座与逐波次迁移。

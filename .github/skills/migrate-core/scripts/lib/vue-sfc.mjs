@@ -1,6 +1,7 @@
 /**
  * Zero-dependency Vue SFC parser & Vue 3 runtime preflight scanner.
  */
+import { loadTypeScript } from './fs-git.mjs';
 
 function countLinesBefore(text, index) {
   let count = 1;
@@ -10,85 +11,288 @@ function countLinesBefore(text, index) {
   return count;
 }
 
-export function parseVueSfc(code) {
-  const scripts = [];
-  const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
-  let m;
-  while ((m = scriptRe.exec(code)) !== null) {
-    const attrs = m[1] || '';
-    const content = m[2] || '';
-    const bodyStart = m.index + m[0].indexOf('>') + 1;
-    scripts.push({
-      content,
-      startLine: countLinesBefore(code, bodyStart),
-      isTs: /\blang\s*=\s*['"]ts(x)?['"]/i.test(attrs),
-      isSetup: /\bsetup\b/i.test(attrs)
+function findTagEnd(str, startIdx) {
+  let quote = null;
+  for (let i = startIdx; i < str.length; i++) {
+    const ch = str[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '>') {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function isSelfClosingAttrs(attrs) {
+  return /\/\s*$/.test(attrs.trimEnd());
+}
+
+function maskHtmlComments(text) {
+  return text.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, ' '));
+}
+
+function stripJsCommentsAndStrings(code) {
+  return code.replace(
+    /\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g,
+    (m) => m.replace(/[^\n]/g, ' ')
+  );
+}
+
+function findRawBlockClose(code, fromIdx, tagName) {
+  const re = new RegExp(`<\\/${tagName}\\s*>`, 'gi');
+  re.lastIndex = fromIdx;
+  const m = re.exec(code);
+  return m ? { start: m.index, end: m.index + m[0].length } : null;
+}
+
+function findTemplateBlockClose(code, fromIdx) {
+  let depth = 1;
+  let pos = fromIdx;
+  while (pos < code.length) {
+    const lt = code.indexOf('<', pos);
+    if (lt === -1) return null;
+
+    if (code.startsWith('<!--', lt)) {
+      const commentEnd = code.indexOf('-->', lt + 4);
+      pos = commentEnd === -1 ? code.length : commentEnd + 3;
+      continue;
+    }
+
+    const closeMatch = code.slice(lt).match(/^<\/template\s*>/i);
+    if (closeMatch) {
+      depth--;
+      if (depth === 0) {
+        return { start: lt, end: lt + closeMatch[0].length };
+      }
+      pos = lt + closeMatch[0].length;
+      continue;
+    }
+
+    const openMatch = code.slice(lt).match(/^<template(?=[\s>/])/i);
+    if (openMatch) {
+      const tagEnd = findTagEnd(code, lt + openMatch[0].length);
+      if (tagEnd === -1) return null;
+      const attrs = code.slice(lt + openMatch[0].length, tagEnd);
+      if (!isSelfClosingAttrs(attrs)) depth++;
+      pos = tagEnd + 1;
+      continue;
+    }
+
+    const anyTag = code.slice(lt).match(/^<[A-Za-z][A-Za-z0-9:_-]*/);
+    if (anyTag) {
+      const tagEnd = findTagEnd(code, lt + anyTag[0].length);
+      pos = tagEnd === -1 ? lt + anyTag[0].length : tagEnd + 1;
+      continue;
+    }
+
+    pos = lt + 1;
+  }
+  return null;
+}
+
+function scanTopLevelSfcBlocks(code) {
+  const blocks = [];
+  let pos = 0;
+
+  while (pos < code.length) {
+    const lt = code.indexOf('<', pos);
+    if (lt === -1) break;
+
+    if (code.startsWith('<!--', lt)) {
+      const commentEnd = code.indexOf('-->', lt + 4);
+      pos = commentEnd === -1 ? code.length : commentEnd + 3;
+      continue;
+    }
+
+    const openMatch = code.slice(lt).match(/^<([A-Za-z][A-Za-z0-9_-]*)(?=[\s>/])/);
+    if (!openMatch) {
+      pos = lt + 1;
+      continue;
+    }
+
+    const tagName = openMatch[1].toLowerCase();
+    const attrsStart = lt + openMatch[0].length;
+    const tagEnd = findTagEnd(code, attrsStart);
+    if (tagEnd === -1) break;
+
+    const rawAttrs = code.slice(attrsStart, tagEnd);
+    const bodyStart = tagEnd + 1;
+
+    if (isSelfClosingAttrs(rawAttrs)) {
+      blocks.push({
+        tag: tagName,
+        attrs: rawAttrs.replace(/\/\s*$/, ''),
+        content: '',
+        bodyStart,
+        startLine: countLinesBefore(code, bodyStart)
+      });
+      pos = bodyStart;
+      continue;
+    }
+
+    let close;
+    if (tagName === 'template') {
+      close = findTemplateBlockClose(code, bodyStart);
+    } else if (tagName === 'script' || tagName === 'style') {
+      close = findRawBlockClose(code, bodyStart, tagName);
+    } else {
+      close = findRawBlockClose(code, bodyStart, tagName);
+    }
+
+    if (!close) {
+      pos = bodyStart;
+      continue;
+    }
+
+    blocks.push({
+      tag: tagName,
+      attrs: rawAttrs,
+      content: code.slice(bodyStart, close.start),
+      bodyStart,
+      startLine: countLinesBefore(code, bodyStart)
     });
+    pos = close.end;
   }
 
+  return blocks;
+}
+
+function parseSlotAttrs(rawAttrs) {
+  let name = 'default';
+  const props = [];
+  const attrRe = /(:|v-bind:)?([A-Za-z_][A-Za-z0-9_.-]*)\s*(?:=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let m;
+  while ((m = attrRe.exec(rawAttrs)) !== null) {
+    const prefix = m[1] || '';
+    const attrName = m[2];
+    const value = m[3] ?? m[4] ?? m[5] ?? '';
+    if (attrName === 'name') {
+      name = prefix ? (value.trim() || '(dynamic)') : (value.trim() || 'default');
+      continue;
+    }
+    if (prefix) {
+      props.push(attrName);
+    }
+  }
+  return { name, props };
+}
+
+export function parseVueSfc(code) {
+  const blocks = scanTopLevelSfcBlocks(code);
+  const scripts = [];
+  const styles = [];
   let template = null;
   let templateStartLine = 1;
   const templateDecisions = [];
   const events = [];
   const usedTags = new Set();
+  const contracts = { vModels: [], vFors: [], slots: [] };
 
-  // Match outer <template>...</template> greedily up to last closing tag to support nested <template v-if>
-  const tplOpen = code.match(/<template\b[^>]*>/i);
-  if (tplOpen && tplOpen.index !== undefined) {
-    const bodyStart = tplOpen.index + tplOpen[0].length;
-    const tplCloseIdx = code.lastIndexOf('</template>');
-    if (tplCloseIdx >= bodyStart) {
-      template = code.slice(bodyStart, tplCloseIdx);
-      templateStartLine = countLinesBefore(code, bodyStart);
+  const htmlBuiltins = new Set([
+    'div', 'span', 'p', 'a', 'button', 'input', 'select', 'option', 'textarea', 'form',
+    'label', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'img', 'svg',
+    'path', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'section', 'header', 'footer', 'main',
+    'nav', 'aside', 'template', 'slot', 'component', 'transition', 'keep-alive', 'br', 'hr'
+  ]);
+
+  for (const blk of blocks) {
+    if (blk.tag === 'script') {
+      scripts.push({
+        content: blk.content,
+        startLine: blk.startLine,
+        isTs: /\blang\s*=\s*['"]ts(x)?['"]/i.test(blk.attrs),
+        isSetup: /\bsetup\b/i.test(blk.attrs)
+      });
+    } else if (blk.tag === 'style') {
+      const langMatch = blk.attrs.match(/\blang\s*=\s*['"]([^'"]+)['"]/i);
+      styles.push({
+        scoped: /\bscoped\b/i.test(blk.attrs),
+        lang: langMatch ? langMatch[1] : 'css'
+      });
+    } else if (blk.tag === 'template' && template === null) {
+      template = blk.content;
+      templateStartLine = blk.startLine;
+      const masked = maskHtmlComments(template);
 
       const dirRe = /\b(v-if|v-else-if|v-show)\s*=\s*(['"])([\s\S]*?)\2/g;
       let dm;
-      while ((dm = dirRe.exec(template)) !== null) {
+      while ((dm = dirRe.exec(masked)) !== null) {
         const expr = (dm[3] || '').replace(/\s+/g, ' ').trim();
         if (!expr) continue;
         templateDecisions.push({
           kind: `vue-${dm[1]}`,
           raw: expr.slice(0, 140),
-          line: templateStartLine + countLinesBefore(template, dm.index) - 1,
+          line: templateStartLine + countLinesBefore(masked, dm.index) - 1,
           scope: '(template)'
         });
       }
 
       const evtRe = /(?:@|v-on:)([a-zA-Z0-9_.:-]+)\s*=\s*(['"])([\s\S]*?)\2/g;
       let em;
-      while ((em = evtRe.exec(template)) !== null) {
+      while ((em = evtRe.exec(masked)) !== null) {
         events.push({
           event: em[1],
           handler: (em[3] || '').replace(/\s+/g, ' ').trim().slice(0, 80),
-          line: templateStartLine + countLinesBefore(template, em.index) - 1
+          line: templateStartLine + countLinesBefore(masked, em.index) - 1
         });
       }
 
+      const vModelRe = /(?:^|[\s/])v-model(?::([a-zA-Z0-9_-]+))?(?:\.([a-zA-Z0-9_.-]+))?\s*=\s*(['"])([\s\S]*?)\3/g;
+      let vm;
+      while ((vm = vModelRe.exec(masked)) !== null) {
+        const expr = (vm[4] || '').replace(/\s+/g, ' ').trim();
+        contracts.vModels.push({
+          prop: vm[1] || 'modelValue',
+          modifiers: vm[2] ? vm[2].split('.').filter(Boolean) : [],
+          expr,
+          line: templateStartLine + countLinesBefore(masked, vm.index) - 1
+        });
+      }
+
+      const vForRe = /(?:^|[\s/])v-for\s*=\s*(['"])([\s\S]*?)\1/g;
+      let fm;
+      while ((fm = vForRe.exec(masked)) !== null) {
+        const expr = (fm[2] || '').replace(/\s+/g, ' ').trim();
+        if (!expr) continue;
+        contracts.vFors.push({
+          expr,
+          line: templateStartLine + countLinesBefore(masked, fm.index) - 1
+        });
+      }
+
+      let slotPos = 0;
+      while (slotPos < masked.length) {
+        const idx = masked.indexOf('<slot', slotPos);
+        if (idx === -1) break;
+        const after = masked[idx + 5];
+        if (!after || !/[\s>/]/.test(after)) {
+          slotPos = idx + 5;
+          continue;
+        }
+        const tagEnd = findTagEnd(masked, idx + 5);
+        if (tagEnd === -1) break;
+        const rawSlotAttrs = masked.slice(idx + 5, tagEnd).replace(/\/\s*$/, '');
+        const { name, props } = parseSlotAttrs(rawSlotAttrs);
+        contracts.slots.push({
+          name,
+          props,
+          line: templateStartLine + countLinesBefore(masked, idx) - 1
+        });
+        slotPos = tagEnd + 1;
+      }
+
       const tagRe = /<([A-Za-z][A-Za-z0-9-]*)[\s>/]/g;
-      const htmlBuiltins = new Set([
-        'div', 'span', 'p', 'a', 'button', 'input', 'select', 'option', 'textarea', 'form',
-        'label', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'img', 'svg',
-        'path', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'section', 'header', 'footer', 'main',
-        'nav', 'aside', 'template', 'slot', 'component', 'transition', 'keep-alive', 'br', 'hr'
-      ]);
       let tm;
-      while ((tm = tagRe.exec(template)) !== null) {
+      while ((tm = tagRe.exec(masked)) !== null) {
         const tag = tm[1];
         if (!htmlBuiltins.has(tag.toLowerCase())) usedTags.add(tag);
       }
     }
-  }
-
-  const styles = [];
-  const styleRe = /<style\b([^>]*)>/gi;
-  let sm;
-  while ((sm = styleRe.exec(code)) !== null) {
-    const attrs = sm[1] || '';
-    const langMatch = attrs.match(/\blang\s*=\s*['"]([^'"]+)['"]/i);
-    styles.push({
-      scoped: /\bscoped\b/i.test(attrs),
-      lang: langMatch ? langMatch[1] : 'css'
-    });
   }
 
   return {
@@ -98,7 +302,8 @@ export function parseVueSfc(code) {
     templateDecisions,
     events,
     usedTags: [...usedTags],
-    styles
+    styles,
+    contracts
   };
 }
 
@@ -115,7 +320,7 @@ export function extractVuexEffects(code, startLine, relFile) {
     while ((m = re.exec(code)) !== null) {
       const line = startLine + countLinesBefore(code, m.index) - 1;
       effects.push({
-        category: 'ReduxDispatch',
+        category: 'StoreDispatch',
         key: label(m[1] || ''),
         relFile,
         loc: `${relFile}:${line}`,
@@ -127,7 +332,403 @@ export function extractVuexEffects(code, startLine, relFile) {
   return effects;
 }
 
-export function scanVuePreflight(code, relFile, modInfo = { name: '(unmapped)', layer: null }) {
+function unwrapExpr(ts, node) {
+  let cur = node;
+  while (
+    cur &&
+    (ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      (typeof ts.isSatisfiesExpression === 'function' && ts.isSatisfiesExpression(cur)) ||
+      ts.isNonNullExpression(cur))
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function normalizeObjectPropName(ts, sf, prop) {
+  if (ts.isSpreadAssignment(prop)) return '...';
+  const name = prop.name;
+  if (!name) return '(computed)';
+  if (ts.isIdentifier(name) || ts.isPrivateIdentifier(name)) return name.text;
+  if (ts.isStringLiteral(name) || ts.isNumericLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) {
+    return name.text;
+  }
+  if (ts.isComputedPropertyName(name)) {
+    return `[${name.expression.getText(sf).replace(/\s+/g, '')}]`;
+  }
+  return name.getText(sf).replace(/\s+/g, '');
+}
+
+function normalizePayloadArg(ts, sf, rawNode) {
+  const node = unwrapExpr(ts, rawNode);
+  if (ts.isObjectLiteralExpression(node)) {
+    const keys = new Set();
+    for (const prop of node.properties) {
+      keys.add(normalizeObjectPropName(ts, sf, prop));
+    }
+    return `{${[...keys].sort().join(',')}}`;
+  }
+  if (ts.isArrayLiteralExpression(node)) return 'array';
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateExpression(node)) {
+    return 'string';
+  }
+  if (ts.isNumericLiteral(node)) return 'number';
+  if (node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword) return 'boolean';
+  if (node.kind === ts.SyntaxKind.NullKeyword) return 'null';
+  if (ts.isIdentifier(node)) return node.text === 'undefined' ? 'undefined' : 'ident';
+  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) return 'prop';
+  if (ts.isCallExpression(node) || ts.isNewExpression(node)) return 'call';
+  return 'expr';
+}
+
+function isEmitCallee(ts, expr) {
+  const target = unwrapExpr(ts, expr);
+  if (ts.isIdentifier(target)) {
+    return target.text === 'emit' || target.text === '$emit';
+  }
+  if (ts.isPropertyAccessExpression(target)) {
+    const prop = target.name.text;
+    if (prop === '$emit') return true;
+    if (prop === 'emit') {
+      const recv = unwrapExpr(ts, target.expression);
+      if (recv.kind === ts.SyntaxKind.ThisKeyword) return true;
+      if (ts.isIdentifier(recv) && /^(ctx|context|setupContext)$/.test(recv.text)) return true;
+    }
+  }
+  return false;
+}
+
+export function extractVueEmitEffects(code, startLine = 1, relFile = '', ts = null) {
+  const effects = [];
+  const resolvedTs = ts || loadTypeScript([], { optional: true });
+
+  if (resolvedTs) {
+    const sf = resolvedTs.createSourceFile(
+      relFile || 'sfc.ts',
+      code,
+      resolvedTs.ScriptTarget.Latest,
+      true,
+      resolvedTs.ScriptKind.TS
+    );
+    const visit = (node) => {
+      if (resolvedTs.isCallExpression(node) && isEmitCallee(resolvedTs, node.expression) && node.arguments.length >= 1) {
+        const evtNode = unwrapExpr(resolvedTs, node.arguments[0]);
+        const evtName =
+          resolvedTs.isStringLiteral(evtNode) || resolvedTs.isNoSubstitutionTemplateLiteral(evtNode)
+            ? evtNode.text
+            : evtNode.getText(sf).replace(/\s+/g, '').slice(0, 80);
+        const payloadArgs = node.arguments.slice(1);
+        const payloadShape =
+          payloadArgs.length === 0
+            ? 'none'
+            : payloadArgs.map((arg) => normalizePayloadArg(resolvedTs, sf, arg)).join(',');
+        const line = startLine + sf.getLineAndCharacterOfPosition(node.getStart(sf)).line;
+        const key = `emit(${evtName}|payload:${payloadShape})`;
+        effects.push({
+          category: 'ComponentEvent',
+          key,
+          event: evtName,
+          payloadShape,
+          relFile,
+          loc: `${relFile}:${line}`,
+          line,
+          scope: '(vue-emit)'
+        });
+      }
+      resolvedTs.forEachChild(node, visit);
+    };
+    visit(sf);
+    return effects;
+  }
+
+  const stripped = stripJsCommentsAndStrings(code);
+  const re = /(?:(?:this|ctx|context|setupContext)\.)?\$?emit\s*\(\s*/g;
+  let m;
+  while ((m = re.exec(stripped)) !== null) {
+    const openEnd = m.index + m[0].length;
+    const rawArgMatch = code.slice(openEnd).match(/^\s*(['"`])([^'"`]+)\1(?:\s*,\s*([^)\n]+))?/);
+    if (!rawArgMatch) continue;
+    const evtName = rawArgMatch[2];
+    const rest = (rawArgMatch[3] || '').trim();
+    let payloadShape = 'none';
+    if (rest) {
+      if (rest.startsWith('{')) {
+        const body = rest.slice(1).split('}')[0] || '';
+        const keys = [...body.matchAll(/([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::|,|$)/g)].map((k) => k[1]);
+        payloadShape = `{${[...new Set(keys)].sort().join(',')}}`;
+      } else if (rest.startsWith('[')) {
+        payloadShape = 'array';
+      } else if (/^['"`]/.test(rest)) {
+        payloadShape = 'string';
+      } else if (/^\d/.test(rest)) {
+        payloadShape = 'number';
+      } else if (/^(true|false)\b/.test(rest)) {
+        payloadShape = 'boolean';
+      } else if (/^null\b/.test(rest)) {
+        payloadShape = 'null';
+      } else if (/^undefined\b/.test(rest)) {
+        payloadShape = 'undefined';
+      } else if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(rest)) {
+        payloadShape = 'ident';
+      } else {
+        payloadShape = 'expr';
+      }
+    }
+    const line = startLine + countLinesBefore(code, m.index) - 1;
+    const key = `emit(${evtName}|payload:${payloadShape})`;
+    effects.push({
+      category: 'ComponentEvent',
+      key,
+      event: evtName,
+      payloadShape,
+      relFile,
+      loc: `${relFile}:${line}`,
+      line,
+      scope: '(vue-emit)'
+    });
+  }
+  return effects;
+}
+
+function isScopeNode(ts, node) {
+  return (
+    ts.isSourceFile(node) ||
+    ts.isBlock(node) ||
+    ts.isModuleBlock(node) ||
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isCaseClause(node) ||
+    ts.isDefaultClause(node)
+  );
+}
+
+function getEnclosingScope(ts, node) {
+  let cur = node.parent;
+  while (cur) {
+    if (isScopeNode(ts, cur)) return cur;
+    cur = cur.parent;
+  }
+  return node.getSourceFile();
+}
+
+function isInTypePosition(ts, node) {
+  let cur = node.parent;
+  while (cur) {
+    if (
+      ts.isTypeNode(cur) ||
+      ts.isTypeAliasDeclaration(cur) ||
+      ts.isInterfaceDeclaration(cur) ||
+      ts.isTypeParameterDeclaration(cur)
+    ) {
+      return true;
+    }
+    if (ts.isVariableDeclaration(cur) || ts.isCallExpression(cur) || ts.isBlock(cur) || ts.isSourceFile(cur)) {
+      return false;
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function collectDeclaredNames(ts, nameNode, out) {
+  if (ts.isIdentifier(nameNode)) {
+    out.add(nameNode.text);
+  } else if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+    for (const el of nameNode.elements) {
+      if (ts.isBindingElement(el)) collectDeclaredNames(ts, el.name, out);
+    }
+  }
+}
+
+function getScopeShadowedNames(ts, scopeNode, targetNames) {
+  const shadowed = new Set();
+  if (ts.isFunctionLike(scopeNode)) {
+    for (const p of scopeNode.parameters) collectDeclaredNames(ts, p.name, shadowed);
+  }
+  if ((ts.isFunctionDeclaration(scopeNode) || ts.isFunctionExpression(scopeNode)) && scopeNode.name) {
+    shadowed.add(scopeNode.name.text);
+  }
+  const statements = ts.isBlock(scopeNode) || ts.isSourceFile(scopeNode) ? scopeNode.statements : [];
+  for (const stmt of statements) {
+    if (ts.isVariableStatement(stmt)) {
+      for (const d of stmt.declarationList.declarations) collectDeclaredNames(ts, d.name, shadowed);
+    } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      shadowed.add(stmt.name.text);
+    } else if (ts.isClassDeclaration(stmt) && stmt.name) {
+      shadowed.add(stmt.name.text);
+    }
+  }
+  return new Set([...shadowed].filter((n) => targetNames.has(n)));
+}
+
+function analyzeStoreBindingUsage(ts, scopeNode, declNode, names, sfc, isSetup) {
+  const usage = new Map(names.map((n) => [n, { callCount: 0, nonCallCount: 0 }]));
+  const nameSet = new Set(names);
+
+  const walk = (node, activeShadowed) => {
+    if (node === declNode.name || node === declNode.initializer) return;
+
+    let nextShadowed = activeShadowed;
+    if (node !== scopeNode && isScopeNode(ts, node)) {
+      const localShadows = getScopeShadowedNames(ts, node, nameSet);
+      if (localShadows.size > 0) {
+        nextShadowed = new Set([...activeShadowed, ...localShadows]);
+      }
+    }
+
+    if (ts.isIdentifier(node) && usage.has(node.text) && !nextShadowed.has(node.text)) {
+      const parent = node.parent;
+      const isDeclName =
+        (ts.isVariableDeclaration(parent) && parent.name === node) ||
+        (ts.isBindingElement(parent) && (parent.name === node || parent.propertyName === node)) ||
+        (ts.isParameter(parent) && parent.name === node) ||
+        (ts.isFunctionDeclaration(parent) && parent.name === node) ||
+        (ts.isClassDeclaration(parent) && parent.name === node) ||
+        (ts.isPropertyAssignment(parent) && parent.name === node) ||
+        (ts.isMethodDeclaration(parent) && parent.name === node) ||
+        (ts.isPropertyAccessExpression(parent) && parent.name === node);
+
+      if (!isDeclName && !isInTypePosition(ts, node)) {
+        const entry = usage.get(node.text);
+        if (parent && ts.isCallExpression(parent) && parent.expression === node) {
+          entry.callCount++;
+        } else {
+          entry.nonCallCount++;
+        }
+      }
+    }
+
+    ts.forEachChild(node, (child) => walk(child, nextShadowed));
+  };
+
+  walk(scopeNode, new Set());
+
+  if (isSetup && sfc && sfc.template) {
+    const maskedTpl = maskHtmlComments(sfc.template);
+    const handlerSet = new Set();
+    for (const ev of sfc.events || []) {
+      const directMatch = ev.handler.match(/^([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*\(|$)/);
+      if (directMatch) handlerSet.add(directMatch[1]);
+    }
+    const tplWithoutEvents = maskedTpl.replace(/(?:@|v-on:)[a-zA-Z0-9_.:-]+\s*=\s*(['"])[\s\S]*?\1/g, ' ');
+    for (const name of names) {
+      const idRe = new RegExp(`\\b${name.replace(/\$/g, '\\$')}\\b`);
+      const entry = usage.get(name);
+      if (idRe.test(tplWithoutEvents)) {
+        entry.nonCallCount++;
+      } else if (handlerSet.has(name)) {
+        entry.callCount++;
+      }
+    }
+  }
+
+  return usage;
+}
+
+function getCalleeName(ts, callExpr) {
+  const expr = unwrapExpr(ts, callExpr.expression);
+  if (ts.isIdentifier(expr)) return expr.text;
+  if (ts.isPropertyAccessExpression(expr)) return expr.name.text;
+  return null;
+}
+
+function isDefinePropsCall(ts, node) {
+  const unwrapped = unwrapExpr(ts, node);
+  if (!ts.isCallExpression(unwrapped)) return false;
+  const callee = getCalleeName(ts, unwrapped);
+  if (callee === 'defineProps') return true;
+  if (callee === 'withDefaults' && unwrapped.arguments.length >= 1) {
+    const inner = unwrapExpr(ts, unwrapped.arguments[0]);
+    return ts.isCallExpression(inner) && getCalleeName(ts, inner) === 'defineProps';
+  }
+  return false;
+}
+
+function isPiniaStoreCall(ts, node) {
+  const unwrapped = unwrapExpr(ts, node);
+  if (!ts.isCallExpression(unwrapped)) return false;
+  const callee = getCalleeName(ts, unwrapped);
+  return Boolean(callee && /^use[A-Z]\w*Store$/.test(callee));
+}
+
+const CLEANUP_FLAG_RE = /^(?:cancelled|canceled|isCancelled|isCanceled|aborted|isAborted|ignore|stale)$/i;
+
+function analyzeWatchCallback(ts, sf, cbNode, cleanupParamIndex) {
+  if (!cbNode || (!ts.isArrowFunction(cbNode) && !ts.isFunctionExpression(cbNode) && !ts.isFunctionDeclaration(cbNode))) {
+    return { hasAsync: false, hasCleanup: false };
+  }
+  let cleanupParamName = null;
+  const cp = cbNode.parameters?.[cleanupParamIndex];
+  if (cp && ts.isIdentifier(cp.name)) cleanupParamName = cp.name.text;
+
+  let hasAsync = false;
+  let hasCleanup = false;
+
+  const walk = (n) => {
+    if (ts.isAwaitExpression(n)) hasAsync = true;
+    if (ts.isCallExpression(n)) {
+      const expr = unwrapExpr(ts, n.expression);
+      if (ts.isIdentifier(expr)) {
+        if (expr.text === 'fetch' || expr.text === 'axios') hasAsync = true;
+        if (
+          expr.text === 'onCleanup' ||
+          expr.text === 'onWatcherCleanup' ||
+          expr.text === 'onInvalidate' ||
+          (cleanupParamName && expr.text === cleanupParamName)
+        ) {
+          hasCleanup = true;
+        }
+      } else if (ts.isPropertyAccessExpression(expr)) {
+        const prop = expr.name.text;
+        const recvText = expr.expression.getText(sf).replace(/\s+/g, '');
+        if (prop === 'then') hasAsync = true;
+        if (prop === 'fetch' && (recvText === 'window' || recvText === 'globalThis')) hasAsync = true;
+        if (recvText === 'axios') hasAsync = true;
+        if (prop === 'abort') hasCleanup = true;
+      }
+    }
+    if (ts.isIdentifier(n)) {
+      if (n.text === 'AbortController' || CLEANUP_FLAG_RE.test(n.text)) {
+        hasCleanup = true;
+      }
+    }
+    ts.forEachChild(n, walk);
+  };
+
+  if (cbNode.body) walk(cbNode.body);
+  return { hasAsync, hasCleanup };
+}
+
+function findReactiveReassignments(ts, scopeNode, declNode, varName, onHit) {
+  const nameSet = new Set([varName]);
+  const walk = (node, shadowed) => {
+    if (node === declNode.name || node === declNode.initializer) return;
+
+    let nextShadowed = shadowed;
+    if (node !== scopeNode && isScopeNode(ts, node)) {
+      const localShadows = getScopeShadowedNames(ts, node, nameSet);
+      if (localShadows.has(varName)) nextShadowed = true;
+    }
+
+    if (
+      !nextShadowed &&
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isIdentifier(node.left) &&
+      node.left.text === varName
+    ) {
+      onHit(node);
+    }
+
+    ts.forEachChild(node, (child) => walk(child, nextShadowed));
+  };
+  walk(scopeNode, false);
+}
+
+export function scanVuePreflight(code, relFile, modInfo = { name: '(unmapped)', layer: null }, ts = null) {
   const findings = [];
   const isVue = relFile.endsWith('.vue');
   const sfc = isVue ? parseVueSfc(code) : null;
@@ -149,85 +750,248 @@ export function scanVuePreflight(code, relFile, modInfo = { name: '(unmapped)', 
     });
   };
 
+  const resolvedTs = ts || loadTypeScript([], { optional: true });
+
   for (const blk of scriptBlocks) {
     const src = blk.content;
     const baseLine = blk.startLine;
 
-    // 1) VUE_DESTRUCTURE_STORE_OR_PROPS_REACTIVITY (HIGH)
-    const destrRe = /\b(?:const|let)\s*\{[^}]+\}\s*=\s*(use[A-Z]\w*Store\s*\([^)]*\)|defineProps\s*(?:<[^>]+>)?\s*\([^)]*\))/g;
-    let m;
-    while ((m = destrRe.exec(src)) !== null) {
-      const line = baseLine + countLinesBefore(src, m.index) - 1;
-      if (!/\b(?:storeToRefs|toRefs)\s*\(/.test(m[0])) {
-        push(
-          'VUE_DESTRUCTURE_STORE_OR_PROPS_REACTIVITY',
-          'HIGH',
-          line,
-          m[0],
-          '直接解构 Pinia store 或 defineProps 会丢失响应性，请改用 storeToRefs() / toRefs() 或直接通过对象属性访问'
-        );
-      }
-    }
+    if (resolvedTs) {
+      const sf = resolvedTs.createSourceFile(
+        relFile,
+        src,
+        resolvedTs.ScriptTarget.Latest,
+        true,
+        blk.isTs ? resolvedTs.ScriptKind.TS : resolvedTs.ScriptKind.JS
+      );
 
-    // 2) VUE_WATCH_ASYNC_NO_CLEANUP (HIGH)
-    const watchRe = /\b(watchEffect|watch)\s*\(/g;
-    while ((m = watchRe.exec(src)) !== null) {
-      const start = m.index;
-      const snippetWindow = src.slice(start, start + 650);
-      const hasAsync = /\bawait\b|\.then\s*\(|\bfetch\s*\(|\baxios\./.test(snippetWindow);
-      const hasCleanup = /\b(onCleanup|onWatcherCleanup|AbortController|cancelled|canceled|ignore)\b/i.test(snippetWindow);
-      if (hasAsync && !hasCleanup) {
-        const line = baseLine + countLinesBefore(src, start) - 1;
-        push(
-          'VUE_WATCH_ASYNC_NO_CLEANUP',
-          'HIGH',
-          line,
-          snippetWindow.split('\n')[0] || m[0],
-          'watch/watchEffect 含异步请求但缺少 onCleanup/onWatcherCleanup 或 AbortController，易引起竞态串数据'
-        );
-      }
-    }
+      const visit = (node) => {
+        // 1) VUE_DESTRUCTURE_STORE_OR_PROPS_REACTIVITY (HIGH)
+        if (
+          resolvedTs.isVariableDeclaration(node) &&
+          resolvedTs.isObjectBindingPattern(node.name) &&
+          node.initializer
+        ) {
+          const init = unwrapExpr(resolvedTs, node.initializer);
+          if (resolvedTs.isCallExpression(init)) {
+            const callee = getCalleeName(resolvedTs, init);
+            if (callee !== 'storeToRefs' && callee !== 'toRefs') {
+              if (isDefinePropsCall(resolvedTs, init)) {
+                const line = baseLine + sf.getLineAndCharacterOfPosition(node.getStart(sf)).line;
+                push(
+                  'VUE_DESTRUCTURE_STORE_OR_PROPS_REACTIVITY',
+                  'HIGH',
+                  line,
+                  node.getText(sf),
+                  '直接解构 defineProps / withDefaults(defineProps(...)) 会丢失响应性，请改用 toRefs() 或直接通过 props 对象属性访问'
+                );
+              } else if (isPiniaStoreCall(resolvedTs, init)) {
+                const elements = node.name.elements;
+                const hasComplexOrRest = elements.some(
+                  (el) => Boolean(el.dotDotDotToken) || !resolvedTs.isIdentifier(el.name)
+                );
+                const bindingNames = elements
+                  .filter((el) => !el.dotDotDotToken && resolvedTs.isIdentifier(el.name))
+                  .map((el) => el.name.text);
 
-    // 3) VUE_REACTIVE_REASSIGN (MEDIUM)
-    const reactiveVars = [];
-    const rRe = /\blet\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*reactive\s*\(/g;
-    while ((m = rRe.exec(src)) !== null) reactiveVars.push(m[1]);
-    for (const v of reactiveVars) {
-      const assignRe = new RegExp(`\\b${v}\\s*=\\s*(?!reactive\\b)`, 'g');
-      let am;
-      while ((am = assignRe.exec(src)) !== null) {
-        const before = src.slice(Math.max(0, am.index - 8), am.index);
-        if (/\blet\s+$/.test(before)) continue;
-        const line = baseLine + countLinesBefore(src, am.index) - 1;
+                let shouldFlag = hasComplexOrRest || bindingNames.length === 0;
+                if (!shouldFlag) {
+                  const scope = getEnclosingScope(resolvedTs, node);
+                  const usage = analyzeStoreBindingUsage(resolvedTs, scope, node, bindingNames, sfc, blk.isSetup);
+                  shouldFlag = bindingNames.some((name) => {
+                    const u = usage.get(name);
+                    return !u || u.nonCallCount > 0 || u.callCount === 0;
+                  });
+                }
+
+                if (shouldFlag) {
+                  const line = baseLine + sf.getLineAndCharacterOfPosition(node.getStart(sf)).line;
+                  push(
+                    'VUE_DESTRUCTURE_STORE_OR_PROPS_REACTIVITY',
+                    'HIGH',
+                    line,
+                    node.getText(sf),
+                    '直接解构 Pinia store 的 state/getter 会丢失响应性，请改用 storeToRefs()（仅直接解构 action 方法安全）'
+                  );
+                }
+              }
+            }
+          }
+        }
+
+        // 2) VUE_WATCH_ASYNC_NO_CLEANUP (HIGH)
+        if (resolvedTs.isCallExpression(node)) {
+          const callee = getCalleeName(resolvedTs, node);
+          if (callee === 'watch' && node.arguments.length >= 2) {
+            const { hasAsync, hasCleanup } = analyzeWatchCallback(resolvedTs, sf, unwrapExpr(resolvedTs, node.arguments[1]), 2);
+            if (hasAsync && !hasCleanup) {
+              const line = baseLine + sf.getLineAndCharacterOfPosition(node.getStart(sf)).line;
+              push(
+                'VUE_WATCH_ASYNC_NO_CLEANUP',
+                'HIGH',
+                line,
+                node.getText(sf).split('\n')[0] || 'watch(...)',
+                'watch 含异步请求但缺少 onCleanup/onWatcherCleanup、AbortController 或取消标记，易引起竞态串数据'
+              );
+            }
+          } else if (
+            (callee === 'watchEffect' || callee === 'watchPostEffect' || callee === 'watchSyncEffect') &&
+            node.arguments.length >= 1
+          ) {
+            const { hasAsync, hasCleanup } = analyzeWatchCallback(resolvedTs, sf, unwrapExpr(resolvedTs, node.arguments[0]), 0);
+            if (hasAsync && !hasCleanup) {
+              const line = baseLine + sf.getLineAndCharacterOfPosition(node.getStart(sf)).line;
+              push(
+                'VUE_WATCH_ASYNC_NO_CLEANUP',
+                'HIGH',
+                line,
+                node.getText(sf).split('\n')[0] || `${callee}(...)`,
+                `${callee} 含异步请求但缺少 onCleanup/onWatcherCleanup、AbortController 或取消标记，易引起竞态串数据`
+              );
+            }
+          }
+        }
+
+        // 3) VUE_REACTIVE_REASSIGN (MEDIUM)
+        if (
+          resolvedTs.isVariableDeclaration(node) &&
+          resolvedTs.isIdentifier(node.name) &&
+          node.initializer &&
+          resolvedTs.isVariableDeclarationList(node.parent) &&
+          !(node.parent.flags & resolvedTs.NodeFlags.Const)
+        ) {
+          const init = unwrapExpr(resolvedTs, node.initializer);
+          if (resolvedTs.isCallExpression(init)) {
+            const callee = getCalleeName(resolvedTs, init);
+            if (callee === 'reactive' || callee === 'shallowReactive') {
+              const varName = node.name.text;
+              const scope = getEnclosingScope(resolvedTs, node);
+              findReactiveReassignments(resolvedTs, scope, node, varName, (assignNode) => {
+                const line = baseLine + sf.getLineAndCharacterOfPosition(assignNode.getStart(sf)).line;
+                push(
+                  'VUE_REACTIVE_REASSIGN',
+                  'MEDIUM',
+                  line,
+                  assignNode.getText(sf),
+                  `对 reactive() 变量 [${varName}] 整对象重新赋值会断开响应性，建议改用 ref() 或 Object.assign()`
+                );
+              });
+            }
+          }
+        }
+
+        // 4) VUE2_DEPRECATED_LIFECYCLE_OR_VMODEL (MEDIUM)
+        if (
+          (resolvedTs.isMethodDeclaration(node) ||
+            resolvedTs.isPropertyAssignment(node) ||
+            resolvedTs.isShorthandPropertyAssignment(node) ||
+            resolvedTs.isPropertyAccessExpression(node)) &&
+          node.name
+        ) {
+          const mName = resolvedTs.isIdentifier(node.name) ? node.name.text : '';
+          if (mName === 'beforeDestroy' || mName === 'destroyed') {
+            const line = baseLine + sf.getLineAndCharacterOfPosition(node.name.getStart(sf)).line;
+            push(
+              'VUE2_DEPRECATED_LIFECYCLE_OR_VMODEL',
+              'MEDIUM',
+              line,
+              mName,
+              `检出 Vue 2 已废弃生命周期 [${mName}]，在 Vue 3 中需迁移为 beforeUnmount/unmounted`
+            );
+          }
+        }
+        if (resolvedTs.isIdentifier(node) && (node.text === '$listeners' || node.text === '$children')) {
+          if (!isInTypePosition(resolvedTs, node)) {
+            const line = baseLine + sf.getLineAndCharacterOfPosition(node.getStart(sf)).line;
+            push(
+              'VUE2_DEPRECATED_LIFECYCLE_OR_VMODEL',
+              'MEDIUM',
+              line,
+              node.text,
+              `检出 Vue 2 已废弃 API [${node.text}]，在 Vue 3 中需迁移为 v-bind="$attrs" / 模板 ref`
+            );
+          }
+        }
+
+        resolvedTs.forEachChild(node, visit);
+      };
+      visit(sf);
+    } else {
+      const stripped = stripJsCommentsAndStrings(src);
+
+      const destrRe = /\b(?:const|let)\s*\{[^}]+\}\s*=\s*(use[A-Z]\w*Store\s*\([^)]*\)|withDefaults\s*\(\s*defineProps\s*(?:<[^>]+>)?\s*\([^)]*\)[^)]*\)|defineProps\s*(?:<[^>]+>)?\s*\([^)]*\))/g;
+      let m;
+      while ((m = destrRe.exec(stripped)) !== null) {
+        const line = baseLine + countLinesBefore(stripped, m.index) - 1;
+        if (!/\b(?:storeToRefs|toRefs)\s*\(/.test(m[0])) {
+          push(
+            'VUE_DESTRUCTURE_STORE_OR_PROPS_REACTIVITY',
+            'HIGH',
+            line,
+            src.slice(m.index, m.index + m[0].length),
+            '直接解构 Pinia store 或 defineProps 会丢失响应性，请改用 storeToRefs() / toRefs() 或直接通过对象属性访问'
+          );
+        }
+      }
+
+      const watchRe = /\b(watchEffect|watch)\s*\(/g;
+      while ((m = watchRe.exec(stripped)) !== null) {
+        const start = m.index;
+        const snippetWindow = stripped.slice(start, start + 650);
+        const hasAsync = /\bawait\b|\.then\s*\(|\bfetch\s*\(|\baxios\./.test(snippetWindow);
+        const hasCleanup = /\b(onCleanup|onWatcherCleanup|AbortController|cancelled|canceled|ignore)\b/i.test(snippetWindow);
+        if (hasAsync && !hasCleanup) {
+          const line = baseLine + countLinesBefore(stripped, start) - 1;
+          push(
+            'VUE_WATCH_ASYNC_NO_CLEANUP',
+            'HIGH',
+            line,
+            src.slice(start, start + 80).split('\n')[0] || m[0],
+            'watch/watchEffect 含异步请求但缺少 onCleanup/onWatcherCleanup 或 AbortController，易引起竞态串数据'
+          );
+        }
+      }
+
+      const reactiveVars = [];
+      const rRe = /\blet\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:shallowR|r)eactive\s*\(/g;
+      while ((m = rRe.exec(stripped)) !== null) reactiveVars.push(m[1]);
+      for (const v of reactiveVars) {
+        const assignRe = new RegExp(`(?<![.=])\\b${v}\\s*=(?!=)\\s*(?!reactive\\b|shallowReactive\\b)`, 'g');
+        let am;
+        while ((am = assignRe.exec(stripped)) !== null) {
+          const before = stripped.slice(Math.max(0, am.index - 8), am.index);
+          if (/\blet\s+$/.test(before)) continue;
+          const line = baseLine + countLinesBefore(stripped, am.index) - 1;
+          push(
+            'VUE_REACTIVE_REASSIGN',
+            'MEDIUM',
+            line,
+            src.slice(am.index, am.index + 80).split('\n')[0],
+            `对 reactive() 变量 [${v}] 整对象重新赋值会断开响应性，建议改用 ref() 或 Object.assign()`
+          );
+        }
+      }
+
+      const depScriptRe = /\b(beforeDestroy|destroyed|\$listeners|\$children)\b/g;
+      while ((m = depScriptRe.exec(stripped)) !== null) {
+        const line = baseLine + countLinesBefore(stripped, m.index) - 1;
         push(
-          'VUE_REACTIVE_REASSIGN',
+          'VUE2_DEPRECATED_LIFECYCLE_OR_VMODEL',
           'MEDIUM',
           line,
-          src.slice(am.index, am.index + 80).split('\n')[0],
-          `对 reactive() 变量 [${v}] 整对象重新赋值会断开响应性，建议改用 ref() 或 Object.assign()`
+          m[0],
+          `检出 Vue 2 已废弃 API [${m[1]}]，在 Vue 3 中需迁移为 beforeUnmount/unmounted/v-bind="$attrs"/模板 ref`
         );
       }
-    }
-
-    // 4) VUE2_DEPRECATED_LIFECYCLE_OR_VMODEL (MEDIUM)
-    const depScriptRe = /\b(beforeDestroy|destroyed|\$listeners|\$children)\b/g;
-    while ((m = depScriptRe.exec(src)) !== null) {
-      const line = baseLine + countLinesBefore(src, m.index) - 1;
-      push(
-        'VUE2_DEPRECATED_LIFECYCLE_OR_VMODEL',
-        'MEDIUM',
-        line,
-        m[0],
-        `检出 Vue 2 已废弃 API [${m[1]}]，在 Vue 3 中需迁移为 beforeUnmount/unmounted/v-bind="$attrs"/模板 ref`
-      );
     }
   }
 
   if (sfc && sfc.template) {
-    const syncRe = /:[a-zA-Z0-9_-]+\.sync\s*=/g;
+    const maskedTpl = maskHtmlComments(sfc.template);
+    const syncRe = /(?:v-bind)?:[a-zA-Z0-9_-]+\.sync\s*=/g;
     let sm;
-    while ((sm = syncRe.exec(sfc.template)) !== null) {
-      const line = sfc.templateStartLine + countLinesBefore(sfc.template, sm.index) - 1;
+    while ((sm = syncRe.exec(maskedTpl)) !== null) {
+      const line = sfc.templateStartLine + countLinesBefore(maskedTpl, sm.index) - 1;
       push(
         'VUE2_DEPRECATED_LIFECYCLE_OR_VMODEL',
         'MEDIUM',
