@@ -28,7 +28,7 @@
 ## 门禁与提交规范
 1. 读取 `.parity/config.json`，运行 **`config.typecheckCmd`**（如有 TS，如 `npx tsc --noEmit`，退出码为 0）；
 2. **定向关联单测（严禁裸跑全库无关测试，严禁空跑参数，实际通过测试数必须 > 0）**：
-   优先调用 `node .github/skills/migrate-core/scripts/parity.mjs run-tests <模块名>`；对应底层命令：
+   优先调用 `node .github/skills/migrate-core/scripts/parity.mjs run-tests <模块名> --cmd '<定向单测命令>'`（**必须显式传测试命令**，脚本不会自动读取 `.parity/config.json` 的 `unitTest.runCmd`；也可写成 `run-tests <模块名> -- <argv...>` 直接透传 argv）；对应底层命令：
    - Open-WC：`npx web-test-runner <改动相关测试文件...>`
    - Jest：`npx jest --findRelatedTests <改动文件...>`
    - Vitest：`npx vitest related --run <改动文件...>`
