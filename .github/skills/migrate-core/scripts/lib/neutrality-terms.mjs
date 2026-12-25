@@ -265,28 +265,42 @@ export function collectGitWorktreeRoots(probeDirs = []) {
 }
 
 /**
+ * 将清单目录格式化为可安全打印到终端的展示形式（绝不泄露本机绝对路径）。
+ * 位于使用者主目录下时缩写为 ~/...（等于主目录时返回 ~）；否则返回 null。
+ */
+export function formatNeutralityHomeForDisplay(dirPath) {
+  const raw = String(dirPath || '').trim();
+  if (!raw) return '';
+  const realDir = resolveRealPath(raw);
+  if (!isInsideUserHome(realDir)) return null;
+  const rel = path.relative(resolveRealPath(os.homedir()), realDir);
+  return rel ? '~/' + rel.split(path.sep).join('/') : '~';
+}
+
+/**
  * 生成前强制校验：清单目录（symlink 解析后的真实路径）一旦落在任何 git 工作树内
  * （工具仓库、当前项目、每个被探测项目及其 worktree，以及清单目录自身所属的仓库），
  * 直接失败，绝不写入。
  */
 export function assertNeutralityHomeOutsideGitWorktrees(home, probeDirs = []) {
   const homeReal = resolveRealPath(home);
-  const reject = (root) => {
+  const reject = () => {
+    const displayHome = formatNeutralityHomeForDisplay(homeReal);
+    const targetDesc = displayHome
+      ? '内部名称清单目录（' + displayHome + '）'
+      : NEUTRALITY_HOME_ENV + ' 指向的目录';
     const err = new Error(
-      '内部名称清单目录位于 git 仓库工作树内（' +
-        homeReal +
-        ' 属于 ' +
-        root +
-        '），为保证清单永不上传，已拒绝生成。请把 ' +
+      targetDesc +
+        '位于 git 仓库工作树内，清单目录不得位于任何 git 仓库工作树内，为保证清单永不上传，已拒绝生成。请将 ' +
         NEUTRALITY_HOME_ENV +
-        ' 指向任何 git 仓库之外的目录。'
+        ' 移出所有 git 仓库工作树后重试。'
     );
     err.exitCode = 2;
     throw err;
   };
 
   for (const root of collectGitWorktreeRoots(probeDirs)) {
-    if (isInsideOrEqual(homeReal, root)) reject(root);
+    if (isInsideOrEqual(homeReal, root)) reject();
   }
 
   // 兜底判定：清单目录自身所属的 git 工作树。
@@ -298,7 +312,7 @@ export function assertNeutralityHomeOutsideGitWorktrees(home, probeDirs = []) {
     const walked = findGitWorktreeRootByWalk(candidate);
     if (!walked) continue;
     const walkedReal = resolveRealPath(walked);
-    if (isInsideOrEqual(homeReal, walkedReal)) reject(walkedReal);
+    if (isInsideOrEqual(homeReal, walkedReal)) reject();
   }
 
   return homeReal;
@@ -833,15 +847,20 @@ export function findNeutralityTermsLeaks(cwd = CWD) {
   const machinePaths = new Set(
     [getMachineTermsPath(home), getMachineStatePath(home)].map((p) => normalizeForCompare(resolveRealPath(p)))
   );
-  const leaks = [];
-  const seen = new Set();
+  const byPath = new Map();
 
   const push = (rawPath, where) => {
     const relPath = normalizeRelPath(rawPath);
     if (!relPath) return;
-    const key = where + '|' + relPath;
-    if (seen.has(key)) return;
-    seen.add(key);
+    const pathKey = normalizeForCompare(relPath);
+    const existing = byPath.get(pathKey);
+    if (existing) {
+      if (!existing.sources.includes(where)) {
+        existing.sources.push(where);
+        existing.where = existing.sources.join('/');
+      }
+      return;
+    }
     const abs = path.resolve(cwd, relPath);
     let reason = null;
     // 三个清单文件名全部覆盖，且 basename 比较已做大小写 / 分隔符规范化
@@ -849,7 +868,7 @@ export function findNeutralityTermsLeaks(cwd = CWD) {
     else if (machinePaths.has(normalizeForCompare(resolveRealPath(abs))) || isInsideDir(abs, home)) {
       reason = 'machine-terms-path';
     }
-    if (reason) leaks.push({ path: relPath, where, reason });
+    if (reason) byPath.set(pathKey, { path: relPath, where, sources: [where], reason });
   };
 
   for (const p of gitNulRecords(['ls-files'], cwd)) push(p, 'tracked');
@@ -861,7 +880,7 @@ export function findNeutralityTermsLeaks(cwd = CWD) {
   for (const rel of parsePorcelainZRecords(gitNulRecords(['status', '--porcelain', '-uall'], cwd))) {
     push(rel, 'worktree');
   }
-  return leaks;
+  return [...byPath.values()];
 }
 
 export function assertNoNeutralityTermsInGit(cwd = CWD) {
