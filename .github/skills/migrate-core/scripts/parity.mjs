@@ -7,18 +7,20 @@
  *   init [--legacy ../legacy-ref/src] [--new src] [--since <rev>] [--round1-fixed]
  *   adopt [--round1-fixed]
  *   verify-map [--strict-new]
- *   status
- *   next [--json]
+ *   status [--apply]
+ *   next [--json] [--dry-run]
+ *   dirty-check [--json]
  *   audit <module>
  *   diagnose <module> --input <json-or-jsonl-file>
  *   verify-diagnosis <module>
+ *   run-tests <module> (--cmd '<command>' | -- <argv...>)
  *   start-fix <module>
  *   mark-fixed <module> [--commit <sha>]
  *   recheck <module>
- *   mark-verified <module> [--ack-new '<reason>']
+ *   mark-verified <module> [--ack-new '<reason>'] [--diff-id <DIFF-xxx>] [--test-receipt <path>]
  *   reopen <module> --reason '<text>'
  *   quarantine <module> --reason '<text>' [--permanent|--auth-blocked]
- *   restore-patch <module>
+ *   restore-patch <module> [--force]
  *   retry <module|--all-blocked> [--exclude a,b]
  *   unblock-plan [--json]
  *   sync-legacy [--from <rev>]
@@ -32,11 +34,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
-import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { createRequire } from 'node:module';
-import { parseVueSfc, extractVuexEffects, scanVuePreflight } from './lib/vue-sfc.mjs';
+import {
+  SOURCE_EXT_RE,
+  ensureDir,
+  readJson,
+  writeJson,
+  sha1Short,
+  tryGit,
+  execGit,
+  requireGit,
+  toPosixRel,
+  collectAllSourceFiles,
+  loadTypeScript,
+  detectCommitConvention,
+  getDirtyWorkspaceFiles,
+  ensureToolDirGitignore,
+  appendJsonl,
+  readJsonl
+} from './lib/fs-git.mjs';
+import * as vueSfc from './lib/vue-sfc.mjs';
 import { extractOpenWcTemplateDecisions, extractOpenWcEffects, scanOpenWcPreflight } from './lib/openwc-ast.mjs';
 import { detectStack } from './lib/stack-detect.mjs';
 
@@ -53,6 +71,7 @@ const BLOCKED_REPORT_PATH = path.join(PARITY_DIR, 'blocked-report.md');
 const HISTORY_PATH = path.join(PARITY_DIR, 'history.jsonl');
 const SUMMARY_REPORT_PATH = path.join(PARITY_DIR, 'SUMMARY.md');
 const QUARANTINE_DIR = path.join(PARITY_DIR, 'quarantine');
+const ALLOWED_DIFFS_PATH = path.join(PARITY_DIR, 'allowed-diffs.md');
 
 const DEFAULT_RULES = {
   adapted: false,
@@ -72,79 +91,15 @@ const STOPWORDS = new Set([
   'get', 'set', 'has', 'then', 'catch'
 ]);
 
-function ensureDir(dir) {
-  fs.mkdirSync(dir, { recursive: true });
-}
-
-function readJson(filePath, fallback) {
-  if (!fs.existsSync(filePath)) return fallback;
-  try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  } catch (err) {
-    console.error(`❌ JSON 解析失败: ${filePath}: ${err.message}`);
-    process.exit(1);
-  }
-}
-
-function writeJson(filePath, data) {
-  ensureDir(path.dirname(filePath));
-  fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + '\n', 'utf8');
-}
-
 function appendHistory(action, details = {}) {
-  ensureDir(PARITY_DIR);
-  fs.appendFileSync(
-    HISTORY_PATH,
-    JSON.stringify({ ts: new Date().toISOString(), action, ...details }) + '\n',
-    'utf8'
-  );
+  appendJsonl(HISTORY_PATH, action, details);
 }
 
 function readHistory() {
-  if (!fs.existsSync(HISTORY_PATH)) return [];
-  return fs
-    .readFileSync(HISTORY_PATH, 'utf8')
-    .split('\n')
-    .filter((l) => l.trim())
-    .map((l) => {
-      try {
-        return JSON.parse(l);
-      } catch {
-        return null;
-      }
-    })
-    .filter(Boolean);
+  return readJsonl(HISTORY_PATH);
 }
 
-function sha1Short(str) {
-  return crypto.createHash('sha1').update(str).digest('hex').slice(0, 12);
-}
-
-function tryGit(gitArgs, cwd = CWD) {
-  try {
-    return execFileSync('git', gitArgs, {
-      cwd,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      maxBuffer: 20 * 1024 * 1024
-    }).replace(/\s+$/, '');
-  } catch {
-    return null;
-  }
-}
-
-let cachedTs = null;
-function loadTypeScript() {
-  if (cachedTs) return cachedTs;
-  const req = createRequire(path.resolve(CWD, 'package.json'));
-  try {
-    cachedTs = process.env.PARITY_TS_PATH ? req(process.env.PARITY_TS_PATH) : req('typescript');
-    return cachedTs;
-  } catch {
-    console.error('❌ 未在当前项目 node_modules 找到 typescript，请在新分支根目录运行或设置 PARITY_TS_PATH。');
-    process.exit(1);
-  }
-}
+const VALID_VERDICTS = new Set(['MISSING', 'EXTRA', 'EQUIVALENT', 'ALLOWED_DIFF']);
 
 const BOOLEAN_FLAGS = new Set([
   'json',
@@ -157,7 +112,9 @@ const BOOLEAN_FLAGS = new Set([
   'auth-required',
   'no-install',
   'no-autostart',
-  'headed'
+  'headed',
+  'dry-run',
+  'apply'
 ]);
 
 const VALUE_FLAGS = new Set([
@@ -178,63 +135,57 @@ const VALUE_FLAGS = new Set([
   'mode',
   'old-cmd',
   'new-cmd',
-  'stack'
+  'stack',
+  'test-receipt',
+  'diff-id',
+  'cmd'
 ]);
+
+function makeCliError(message, exitCode = 1) {
+  const err = new Error(message);
+  err.exitCode = exitCode;
+  return err;
+}
 
 function parseCliArgs(argv) {
   const positional = [];
   const flags = {};
+  let passthrough = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    if (a === '--') {
+      passthrough = argv.slice(i + 1);
+      break;
+    }
     if (a.startsWith('--')) {
       const raw = a.slice(2);
       const eqIdx = raw.indexOf('=');
+      const name = eqIdx !== -1 ? raw.slice(0, eqIdx) : raw;
+      if (!BOOLEAN_FLAGS.has(name) && !VALUE_FLAGS.has(name)) {
+        throw makeCliError(`未知参数: --${name}`, 1);
+      }
       if (eqIdx !== -1) {
-        flags[raw.slice(0, eqIdx)] = raw.slice(eqIdx + 1);
-      } else if (BOOLEAN_FLAGS.has(raw)) {
-        flags[raw] = true;
-      } else if (VALUE_FLAGS.has(raw)) {
-        if (i + 1 < argv.length) {
-          flags[raw] = argv[++i];
-        } else {
-          flags[raw] = '';
+        if (BOOLEAN_FLAGS.has(name)) {
+          throw makeCliError(`布尔参数不接受赋值: --${name}`, 1);
         }
+        flags[name] = raw.slice(eqIdx + 1);
+      } else if (BOOLEAN_FLAGS.has(name)) {
+        flags[name] = true;
       } else {
-        const next = argv[i + 1];
-        if (next !== undefined && !next.startsWith('--')) {
-          flags[raw] = next;
-          i++;
-        } else {
-          flags[raw] = true;
+        if (i + 1 >= argv.length) {
+          throw makeCliError(`参数 --${name} 缺少值`, 1);
         }
+        flags[name] = argv[++i];
       }
     } else {
       positional.push(a);
     }
   }
-  return { cmd: positional[0], arg1: positional[1], flags };
+  return { cmd: positional[0], arg1: positional[1], flags, passthrough };
 }
 
 function collectSourceFiles(entryPath) {
-  const absEntry = path.resolve(CWD, entryPath);
-  if (!fs.existsSync(absEntry)) return [];
-  const stat = fs.statSync(absEntry);
-  if (stat.isFile()) return [absEntry];
-  const out = [];
-  for (const item of fs.readdirSync(absEntry, { withFileTypes: true })) {
-    if (['node_modules', 'dist', 'build', '.git', '.parity', '.migrate', '__tests__', '__mocks__'].includes(item.name)) continue;
-    const full = path.join(absEntry, item.name);
-    if (item.isDirectory()) {
-      out.push(...collectSourceFiles(full));
-    } else if (/\.(jsx?|tsx?|vue)$/i.test(item.name) && !/\.(test|spec|d)\.[jt]sx?$/i.test(item.name)) {
-      out.push(full);
-    }
-  }
-  return out.sort();
-}
-
-function toPosixRel(fromDir, absFile) {
-  return path.relative(fromDir, absFile).split(path.sep).join('/');
+  return collectAllSourceFiles(entryPath, { cwd: CWD, includeVue: true });
 }
 
 function detectEnvironment(flags = {}) {
@@ -380,14 +331,17 @@ function getLegacyGitDiffForPaths(config, fromRev, toRev, oldPaths) {
   );
 }
 
-function syncLegacyUpstream(config, modulesDoc, state, explicitFromRev = null) {
+function syncLegacyUpstream(config, modulesDoc, state, explicitFromRev = null, opts = {}) {
+  const dryRun = Boolean(opts.dryRun);
   const currentLegacyHead = getLegacyHead(config);
   if (!currentLegacyHead) return { synced: false, reason: 'legacy_git_unavailable' };
 
   if (!explicitFromRev && !config.lastLegacyHead) {
-    config.lastLegacyHead = currentLegacyHead;
-    writeJson(CONFIG_PATH, config);
-    return { synced: false, initializedBaseline: true, legacyHead: currentLegacyHead };
+    if (!dryRun) {
+      config.lastLegacyHead = currentLegacyHead;
+      writeJson(CONFIG_PATH, config);
+    }
+    return { synced: false, initializedBaseline: !dryRun, pendingBaselineInit: dryRun, legacyHead: currentLegacyHead };
   }
 
   const fromRev = explicitFromRev || state.activeLegacySync?.fromRev || config.lastLegacyHead;
@@ -442,30 +396,32 @@ function syncLegacyUpstream(config, modulesDoc, state, explicitFromRev = null) {
       .filter(matchesOldPaths)
       .map((absFile) => toPosixRel(CWD, absFile));
     affectedModules.push(mod.name);
-    const prev = state.modules[mod.name] || {};
-    const nextModState = {
-      ...prev,
-      status: 'PENDING',
-      reopenAttempts: 0,
-      quarantineCount: 0,
-      baseHeadBeforeFix: null,
-      lastFixRange: null,
-      preFixDirtyFiles: null,
-      legacyDeltaRange: { fromRev, toRev: currentLegacyHead },
-      lastUpdated: new Date().toISOString()
-    };
-    if (moduleDeletedOldPaths.length > 0) {
-      nextModState.legacyDeletedOldFiles = [
-        ...new Set([...(prev.legacyDeletedOldFiles || []), ...moduleDeletedOldPaths])
-      ];
-    } else {
-      delete nextModState.legacyDeletedOldFiles;
+    if (!dryRun) {
+      const prev = state.modules[mod.name] || {};
+      const nextModState = {
+        ...prev,
+        status: 'PENDING',
+        reopenAttempts: 0,
+        quarantineCount: 0,
+        baseHeadBeforeFix: null,
+        lastFixRange: null,
+        preFixDirtyFiles: null,
+        legacyDeltaRange: { fromRev, toRev: currentLegacyHead },
+        lastUpdated: new Date().toISOString()
+      };
+      if (moduleDeletedOldPaths.length > 0) {
+        nextModState.legacyDeletedOldFiles = [
+          ...new Set([...(prev.legacyDeletedOldFiles || []), ...moduleDeletedOldPaths])
+        ];
+      } else {
+        delete nextModState.legacyDeletedOldFiles;
+      }
+      state.modules[mod.name] = nextModState;
+      const diagJsonl = path.join(PARITY_DIR, 'diagnosis', `${mod.name}.jsonl`);
+      const activeAudit = path.join(PARITY_DIR, 'snapshots', `${mod.name}-active-audit.json`);
+      if (fs.existsSync(diagJsonl)) fs.rmSync(diagJsonl, { force: true });
+      if (fs.existsSync(activeAudit)) fs.rmSync(activeAudit, { force: true });
     }
-    state.modules[mod.name] = nextModState;
-    const diagJsonl = path.join(PARITY_DIR, 'diagnosis', `${mod.name}.jsonl`);
-    const activeAudit = path.join(PARITY_DIR, 'snapshots', `${mod.name}-active-audit.json`);
-    if (fs.existsSync(diagJsonl)) fs.rmSync(diagJsonl, { force: true });
-    if (fs.existsSync(activeAudit)) fs.rmSync(activeAudit, { force: true });
   }
 
   const cov = computeCoverage(config, modulesDoc);
@@ -473,32 +429,37 @@ function syncLegacyUpstream(config, modulesDoc, state, explicitFromRev = null) {
   const deletedFiles = [...deletedRelSet].sort();
 
   if (affectedModules.length === 0 && cov.uncoveredLegacy.length === 0 && cov.invalidPaths.length === 0) {
-    config.lastLegacyHead = currentLegacyHead;
-    writeJson(CONFIG_PATH, config);
-    appendHistory('LEGACY_SYNC_NOOP', { fromRev, toRev: currentLegacyHead, changedFilesCount: changedFiles.length });
-    return { synced: true, affectedModules: [], changedFiles, deletedFiles, fromRev, toRev: currentLegacyHead };
+    if (!dryRun) {
+      config.lastLegacyHead = currentLegacyHead;
+      writeJson(CONFIG_PATH, config);
+      appendHistory('LEGACY_SYNC_NOOP', { fromRev, toRev: currentLegacyHead, changedFilesCount: changedFiles.length });
+    }
+    return { synced: true, dryRun, affectedModules: [], changedFiles, deletedFiles, fromRev, toRev: currentLegacyHead };
   }
 
-  const prevSync = state.activeLegacySync || {};
-  state.activeLegacySync = {
-    fromRev,
-    toRev: currentLegacyHead,
-    changedFiles: [...new Set([...(prevSync.changedFiles || []), ...changedFiles])],
-    deletedFiles: [...new Set([...(prevSync.deletedFiles || []), ...deletedFiles])],
-    affectedModules: [...new Set([...(prevSync.affectedModules || []), ...affectedModules])],
-    updatedAt: new Date().toISOString()
-  };
-  writeJson(STATE_PATH, state);
-  appendHistory('LEGACY_UPSTREAM_SYNCED', {
-    fromRev,
-    toRev: currentLegacyHead,
-    affectedModules,
-    changedFilesCount: changedFiles.length,
-    deletedFilesCount: deletedFiles.length,
-    uncoveredLegacyCount: cov.uncoveredLegacy.length
-  });
+  if (!dryRun) {
+    const prevSync = state.activeLegacySync || {};
+    state.activeLegacySync = {
+      fromRev,
+      toRev: currentLegacyHead,
+      changedFiles: [...new Set([...(prevSync.changedFiles || []), ...changedFiles])],
+      deletedFiles: [...new Set([...(prevSync.deletedFiles || []), ...deletedFiles])],
+      affectedModules: [...new Set([...(prevSync.affectedModules || []), ...affectedModules])],
+      updatedAt: new Date().toISOString()
+    };
+    writeJson(STATE_PATH, state);
+    appendHistory('LEGACY_UPSTREAM_SYNCED', {
+      fromRev,
+      toRev: currentLegacyHead,
+      affectedModules,
+      changedFilesCount: changedFiles.length,
+      deletedFilesCount: deletedFiles.length,
+      uncoveredLegacyCount: cov.uncoveredLegacy.length
+    });
+  }
   return {
     synced: true,
+    dryRun,
     fromRev,
     toRev: currentLegacyHead,
     affectedModules,
@@ -554,35 +515,43 @@ function isLineIncremental(incMap, absFile, line) {
 
 const urlConstTableCache = new Map();
 
-function evalStaticStringWithMap(ts, node, localMap, depth = 0) {
+function evalStaticStringWithMap(ts, node, localMap, fallbackMap = null, depth = 0) {
   if (!node || depth > 4) return null;
   if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node)) {
-    return evalStaticStringWithMap(ts, node.expression, localMap, depth + 1);
+    return evalStaticStringWithMap(ts, node.expression, localMap, fallbackMap, depth + 1);
   }
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text;
-  if (ts.isIdentifier(node)) return localMap.has(node.text) ? localMap.get(node.text) : null;
+  if (ts.isIdentifier(node)) {
+    if (localMap.has(node.text)) return localMap.get(node.text);
+    if (fallbackMap && fallbackMap.has(node.text)) return fallbackMap.get(node.text);
+    return null;
+  }
   if (ts.isPropertyAccessExpression(node)) {
     const key = node.getText().replace(/\s+/g, '');
-    return localMap.has(key) ? localMap.get(key) : null;
+    if (localMap.has(key)) return localMap.get(key);
+    if (fallbackMap && fallbackMap.has(key)) return fallbackMap.get(key);
+    return null;
   }
   if (ts.isElementAccessExpression(node) && node.argumentExpression && ts.isStringLiteral(node.argumentExpression)) {
     const key = `${node.expression.getText().replace(/\s+/g, '')}.${node.argumentExpression.text}`;
-    return localMap.has(key) ? localMap.get(key) : null;
+    if (localMap.has(key)) return localMap.get(key);
+    if (fallbackMap && fallbackMap.has(key)) return fallbackMap.get(key);
+    return null;
   }
   if (ts.isTemplateExpression(node)) {
     return (
       node.head.text +
       node.templateSpans
         .map((s) => {
-          const v = evalStaticStringWithMap(ts, s.expression, localMap, depth + 1);
+          const v = evalStaticStringWithMap(ts, s.expression, localMap, fallbackMap, depth + 1);
           return `${v !== null ? v : ':param'}${s.literal.text}`;
         })
         .join('')
     ).replace(/(:param)+/g, ':param');
   }
   if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-    const left = evalStaticStringWithMap(ts, node.left, localMap, depth + 1);
-    const right = evalStaticStringWithMap(ts, node.right, localMap, depth + 1);
+    const left = evalStaticStringWithMap(ts, node.left, localMap, fallbackMap, depth + 1);
+    const right = evalStaticStringWithMap(ts, node.right, localMap, fallbackMap, depth + 1);
     if (left === null && right === null) return null;
     return `${left !== null ? left : ':param'}${right !== null ? right : ':param'}`.replace(/(:param)+/g, ':param');
   }
@@ -597,9 +566,37 @@ function buildUrlConstantTable(sideRoot, rules) {
   const ts = loadTypeScript();
   const apiUrlRe = new RegExp(rules.apiUrlRegex, 'i');
   const constMap = new Map();
+  const globalStrings = new Map();
   const files = collectSourceFiles(sideRoot);
 
-  const walkObjectLiteral = (sf, objNode, prefix, localStrings, depth) => {
+  const parsedUnits = [];
+  for (const absFile of files) {
+    let code = '';
+    try {
+      code = fs.readFileSync(absFile, 'utf8');
+    } catch {
+      continue;
+    }
+    const ext = path.extname(absFile).toLowerCase();
+    if (ext === '.vue') {
+      const sfc = vueSfc.parseVueSfc(code);
+      for (const blk of sfc.scripts) {
+        const kind = blk.isTs ? ts.ScriptKind.TS : ts.ScriptKind.JS;
+        parsedUnits.push({
+          sf: ts.createSourceFile(absFile, blk.content, ts.ScriptTarget.Latest, true, kind),
+          localStrings: new Map()
+        });
+      }
+    } else {
+      const kind = ext === '.ts' ? ts.ScriptKind.TS : ext === '.tsx' ? ts.ScriptKind.TSX : ts.ScriptKind.JSX;
+      parsedUnits.push({
+        sf: ts.createSourceFile(absFile, code, ts.ScriptTarget.Latest, true, kind),
+        localStrings: new Map()
+      });
+    }
+  }
+
+  const walkObjectLiteral = (objNode, prefix, localStrings, fallbackMap, depth) => {
     if (depth > 3) return;
     for (const prop of objNode.properties) {
       if (!ts.isPropertyAssignment(prop)) continue;
@@ -612,61 +609,62 @@ function buildUrlConstantTable(sideRoot, rules) {
       let init = prop.initializer;
       while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init)) init = init.expression;
       if (ts.isObjectLiteralExpression(init)) {
-        walkObjectLiteral(sf, init, fullKey, localStrings, depth + 1);
+        walkObjectLiteral(init, fullKey, localStrings, fallbackMap, depth + 1);
       } else {
-        const val = evalStaticStringWithMap(ts, init, localStrings);
+        const val = evalStaticStringWithMap(ts, init, localStrings, fallbackMap);
         if (val !== null) {
           localStrings.set(fullKey, val);
+          if (!globalStrings.has(fullKey) || fallbackMap) globalStrings.set(fullKey, val);
           if (apiUrlRe.test(val)) constMap.set(fullKey, val);
         }
       }
     }
   };
 
-  for (const absFile of files) {
-    let code = '';
-    try {
-      code = fs.readFileSync(absFile, 'utf8');
-    } catch {
-      continue;
+  const runPass = (fallbackMap) => {
+    for (const { sf, localStrings } of parsedUnits) {
+      const visitConst = (node) => {
+        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+          const name = node.name.text;
+          let init = node.initializer;
+          while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init)) init = init.expression;
+          if (ts.isObjectLiteralExpression(init)) {
+            walkObjectLiteral(init, name, localStrings, fallbackMap, 1);
+          } else {
+            const val = evalStaticStringWithMap(ts, init, localStrings, fallbackMap);
+            if (val !== null) {
+              localStrings.set(name, val);
+              if (!globalStrings.has(name) || (fallbackMap && val !== ':param' && !val.includes(':param'))) {
+                globalStrings.set(name, val);
+              }
+              if (apiUrlRe.test(val)) constMap.set(name, val);
+            }
+          }
+        } else if (ts.isEnumDeclaration(node) && node.name) {
+          const enumName = node.name.text;
+          for (const member of node.members) {
+            const mName =
+              ts.isIdentifier(member.name) || ts.isStringLiteral(member.name) ? member.name.text : null;
+            if (!mName || !member.initializer) continue;
+            if (ts.isStringLiteral(member.initializer) || ts.isNoSubstitutionTemplateLiteral(member.initializer)) {
+              const fullKey = `${enumName}.${mName}`;
+              const val = member.initializer.text;
+              localStrings.set(fullKey, val);
+              globalStrings.set(fullKey, val);
+              if (apiUrlRe.test(val)) constMap.set(fullKey, val);
+            }
+          }
+        }
+        ts.forEachChild(node, visitConst);
+      };
+      visitConst(sf);
     }
-    const ext = path.extname(absFile).toLowerCase();
-    const kind = ext === '.ts' ? ts.ScriptKind.TS : ext === '.tsx' ? ts.ScriptKind.TSX : ts.ScriptKind.JSX;
-    const sf = ts.createSourceFile(absFile, code, ts.ScriptTarget.Latest, true, kind);
-    const localStrings = new Map();
+  };
 
-    const visitConst = (node) => {
-      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
-        const name = node.name.text;
-        let init = node.initializer;
-        while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init)) init = init.expression;
-        if (ts.isObjectLiteralExpression(init)) {
-          walkObjectLiteral(sf, init, name, localStrings, 1);
-        } else {
-          const val = evalStaticStringWithMap(ts, init, localStrings);
-          if (val !== null) {
-            localStrings.set(name, val);
-            if (apiUrlRe.test(val)) constMap.set(name, val);
-          }
-        }
-      } else if (ts.isEnumDeclaration(node) && node.name) {
-        const enumName = node.name.text;
-        for (const member of node.members) {
-          const mName =
-            ts.isIdentifier(member.name) || ts.isStringLiteral(member.name) ? member.name.text : null;
-          if (!mName || !member.initializer) continue;
-          if (ts.isStringLiteral(member.initializer) || ts.isNoSubstitutionTemplateLiteral(member.initializer)) {
-            const fullKey = `${enumName}.${mName}`;
-            const val = member.initializer.text;
-            localStrings.set(fullKey, val);
-            if (apiUrlRe.test(val)) constMap.set(fullKey, val);
-          }
-        }
-      }
-      ts.forEachChild(node, visitConst);
-    };
-    visitConst(sf);
-  }
+  // Pass 1: collect literal constants across all files (including .vue <script> blocks)
+  runPass(null);
+  // Pass 2: resolve references to constants declared in files ordered later
+  runPass(globalStrings);
 
   urlConstTableCache.set(cacheKey, constMap);
   return constMap;
@@ -911,18 +909,31 @@ function scanPaths(side, targetPaths, sideRoot, rules, incMap = new Map()) {
 
     const scanUnits = [];
     if (ext === '.vue') {
-      const sfc = parseVueSfc(code);
+      const sfc = vueSfc.parseVueSfc(code);
       for (const blk of sfc.scripts) {
         scanUnits.push({
           text: blk.content,
           lineOffset: blk.startLine - 1,
           kind: blk.isTs ? ts.ScriptKind.TS : ts.ScriptKind.JS
         });
-        for (const ve of extractVuexEffects(blk.content, blk.startLine, relFile)) {
+        for (const ve of vueSfc.extractVuexEffects(blk.content, blk.startLine, relFile)) {
+          const normCategory =
+            ve.category === 'ReduxDispatch' || ve.category === 'StoreDispatch' ? 'StoreDispatch' : ve.category;
           effects.push({
             ...ve,
+            category: normCategory,
             inc: isLineIncremental(incMap, absFile, ve.line),
-            fp: nextFingerprint('EFF', relFile, ve.scope, ve.category, ve.key)
+            fp: nextFingerprint('EFF', relFile, ve.scope, normCategory, ve.key)
+          });
+        }
+        const emitEffects = vueSfc.extractVueEmitEffects?.(blk.content, blk.startLine, relFile) || [];
+        for (const em of emitEffects) {
+          const cat = em.category || 'ComponentEvent';
+          effects.push({
+            ...em,
+            category: cat,
+            inc: isLineIncremental(incMap, absFile, em.line),
+            fp: nextFingerprint('EFF', relFile, em.scope || '(vue-emit)', cat, em.key)
           });
         }
       }
@@ -954,10 +965,46 @@ function scanPaths(side, targetPaths, sideRoot, rules, incMap = new Map()) {
       const sf = ts.createSourceFile(absFile, unit.text, ts.ScriptTarget.Latest, true, unit.kind);
       const scopeStack = [];
       const localStrings = new Map();
+      const consumedUrlNodes = new Set();
       const { connectedActions, destructuredConnectedActions } =
         side === 'OLD'
           ? collectConnectedActionNames(ts, sf)
           : { connectedActions: new Set(), destructuredConnectedActions: new Set() };
+
+      const markConsumedUrlNode = (n) => {
+        if (!n) return;
+        consumedUrlNodes.add(n);
+        if (ts.isParenthesizedExpression(n) || ts.isAsExpression(n)) {
+          markConsumedUrlNode(n.expression);
+        }
+      };
+
+      const describeArgShape = (arg) => {
+        let cur = arg;
+        while (cur && (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur))) cur = cur.expression;
+        if (!cur) return 'empty';
+        if (ts.isObjectLiteralExpression(cur)) {
+          const keys = [];
+          for (const p of cur.properties) {
+            if (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p) || ts.isMethodDeclaration(p)) {
+              const nameText =
+                ts.isIdentifier(p.name) || ts.isStringLiteral(p.name) || ts.isNumericLiteral(p.name)
+                  ? p.name.text
+                  : p.name?.getText(sf);
+              if (nameText) keys.push(nameText);
+            } else if (ts.isSpreadAssignment(p)) {
+              keys.push('...spread');
+            }
+          }
+          return `{${[...new Set(keys)].sort().join(',')}}`;
+        }
+        if (ts.isArrayLiteralExpression(cur)) return `[${cur.elements.length}]`;
+        if (ts.isStringLiteral(cur) || ts.isNoSubstitutionTemplateLiteral(cur) || ts.isTemplateExpression(cur)) return 'string';
+        if (ts.isNumericLiteral(cur)) return 'number';
+        if (cur.kind === ts.SyntaxKind.TrueKeyword || cur.kind === ts.SyntaxKind.FalseKeyword) return 'boolean';
+        if (cur.kind === ts.SyntaxKind.NullKeyword) return 'null';
+        return 'expr';
+      };
 
       const locOf = (node) => {
         const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
@@ -1001,7 +1048,7 @@ function scanPaths(side, targetPaths, sideRoot, rules, incMap = new Map()) {
         ts.isBinaryExpression(node.parent) &&
         node.parent.operatorToken.kind === ts.SyntaxKind.PlusToken
       );
-      if (isTopPlus) {
+      if (isTopPlus && !consumedUrlNodes.has(node)) {
         const str = extractUrlString(node, sf, localStrings, false);
         if (str && apiUrlRe.test(str)) {
           const info = locOf(node);
@@ -1022,6 +1069,7 @@ function scanPaths(side, targetPaths, sideRoot, rules, incMap = new Map()) {
 
         if (httpCalleeRe.test(callee)) {
           let u = firstArg ? extractUrlString(firstArg, sf, localStrings, true) : null;
+          let matchedUrlNode = u ? firstArg : null;
           if (!u && firstArg && ts.isObjectLiteralExpression(firstArg)) {
             const urlProp = firstArg.properties.find(
               (p) =>
@@ -1031,9 +1079,11 @@ function scanPaths(side, targetPaths, sideRoot, rules, incMap = new Map()) {
             );
             if (urlProp) {
               u = extractUrlString(urlProp.initializer, sf, localStrings, true);
+              if (u) matchedUrlNode = urlProp.initializer;
             }
           }
           if (u) {
+            if (matchedUrlNode) markConsumedUrlNode(matchedUrlNode);
             const info = locOf(node);
             const key = normalizeApiPath(u);
             apis.push({
@@ -1055,6 +1105,7 @@ function scanPaths(side, targetPaths, sideRoot, rules, incMap = new Map()) {
           });
         };
 
+        const callbackPropMatch = callee.match(/^(?:this\.)?props\??\.(on[A-Z][A-Za-z0-9_$]*)$/);
         if (
           /^(window\.)?(localStorage|sessionStorage)\.(getItem|setItem|removeItem)$/.test(callee) ||
           /^Cookies\.(get|set|remove)$/.test(callee)
@@ -1065,14 +1116,22 @@ function scanPaths(side, targetPaths, sideRoot, rules, incMap = new Map()) {
         } else if (uiFeedbackRe.test(callee)) {
           pushEffect('UIFeedback', `${callee}(${firstText})`);
         } else if (/(^|\.)dispatch$/.test(callee) && firstArg) {
-          pushEffect('ReduxDispatch', `dispatch(${firstText})`);
+          if (!(ext === '.vue' && /(^|\.)\$store\.dispatch$/.test(callee))) {
+            pushEffect('ReduxDispatch', `dispatch(${firstText})`);
+          }
         } else if (side === 'OLD' && connectedActions.size > 0) {
           const propMatch = callee.match(/^(?:this\.)?props\.([A-Za-z_$][A-Za-z0-9_$]*)$/);
           if (propMatch && connectedActions.has(propMatch[1])) {
             pushEffect('ReduxDispatch', `connectProp(${propMatch[1]}(${firstText}))`);
           } else if (ts.isIdentifier(node.expression) && destructuredConnectedActions.has(node.expression.text)) {
             pushEffect('ReduxDispatch', `connectProp(${node.expression.text}(${firstText}))`);
+          } else if (callbackPropMatch && node.arguments.length >= 1) {
+            const shapes = node.arguments.map(describeArgShape).join(',');
+            pushEffect('ComponentEvent', `${callbackPropMatch[1]}(${shapes})`);
           }
+        } else if (callbackPropMatch && node.arguments.length >= 1) {
+          const shapes = node.arguments.map(describeArgShape).join(',');
+          pushEffect('ComponentEvent', `${callbackPropMatch[1]}(${shapes})`);
         }
       }
 
@@ -1162,9 +1221,44 @@ function diffByKey(oldArr, newArr) {
   for (const x of newArr) newKeys.set(x.key, [...(newKeys.get(x.key) || []), x]);
   const onlyOld = [];
   const onlyNew = [];
-  for (const [k, items] of oldKeys) if (!newKeys.has(k)) onlyOld.push(...items);
-  for (const [k, items] of newKeys) if (!oldKeys.has(k)) onlyNew.push(...items);
+  const allKeys = new Set([...oldKeys.keys(), ...newKeys.keys()]);
+
+  for (const k of allKeys) {
+    const oList = [...(oldKeys.get(k) || [])];
+    const nList = [...(newKeys.get(k) || [])];
+    const oldCount = oList.length;
+    const newCount = nList.length;
+    const usedOld = new Set();
+    const usedNew = new Set();
+
+    // First pair items with matching normalized scope
+    for (let oi = 0; oi < oList.length; oi++) {
+      const oScope = normalizeToken(oList[oi].scope || '');
+      const ni = nList.findIndex((nItem, idx) => !usedNew.has(idx) && normalizeToken(nItem.scope || '') === oScope);
+      if (ni !== -1) {
+        usedOld.add(oi);
+        usedNew.add(ni);
+      }
+    }
+
+    // Then greedily pair remaining up to Math.min(oldCount, newCount)
+    const remOld = oList.filter((_, idx) => !usedOld.has(idx));
+    const remNew = nList.filter((_, idx) => !usedNew.has(idx));
+    const pairCount = Math.min(remOld.length, remNew.length);
+    const hasCountMismatch = oldCount > 0 && newCount > 0 && oldCount !== newCount;
+
+    for (let i = pairCount; i < remOld.length; i++) {
+      onlyOld.push(hasCountMismatch ? { ...remOld[i], countDiff: { oldCount, newCount } } : remOld[i]);
+    }
+    for (let i = pairCount; i < remNew.length; i++) {
+      onlyNew.push(hasCountMismatch ? { ...remNew[i], countDiff: { oldCount, newCount } } : remNew[i]);
+    }
+  }
   return { onlyOld, onlyNew };
+}
+
+function formatCountDiff(x) {
+  return x.countDiff ? ` [调用次数: old=${x.countDiff.oldCount}, new=${x.countDiff.newCount}]` : '';
 }
 
 function computeModuleDiff(mod, config, rules, ledger, overrideSinceRev = null) {
@@ -1193,10 +1287,10 @@ function computeModuleDiff(mod, config, rules, ledger, overrideSinceRev = null) 
   const rawSuspects = [];
   const apiDiff = diffByKey(oldRes.apis, newRes.apis);
   apiDiff.onlyOld.forEach((x, i) =>
-    rawSuspects.push({ id: `API-OLD-${i + 1}`, section: 'API-OLD', side: 'OLD', label: x.raw, ...x })
+    rawSuspects.push({ id: `API-OLD-${i + 1}`, section: 'API-OLD', side: 'OLD', label: `${x.raw}${formatCountDiff(x)}`, ...x })
   );
   apiDiff.onlyNew.forEach((x, i) =>
-    rawSuspects.push({ id: `API-NEW-${i + 1}`, section: 'API-NEW', side: 'NEW', label: x.raw, ...x })
+    rawSuspects.push({ id: `API-NEW-${i + 1}`, section: 'API-NEW', side: 'NEW', label: `${x.raw}${formatCountDiff(x)}`, ...x })
   );
 
   const effDiff = diffByKey(
@@ -1204,10 +1298,10 @@ function computeModuleDiff(mod, config, rules, ledger, overrideSinceRev = null) 
     newRes.effects.filter((e) => e.category !== 'ReduxDispatch')
   );
   effDiff.onlyOld.forEach((x, i) =>
-    rawSuspects.push({ id: `EFF-OLD-${i + 1}`, section: 'EFF-OLD', side: 'OLD', label: `[${x.category}] ${x.key}`, ...x })
+    rawSuspects.push({ id: `EFF-OLD-${i + 1}`, section: 'EFF-OLD', side: 'OLD', label: `[${x.category}] ${x.key}${formatCountDiff(x)}`, ...x })
   );
   effDiff.onlyNew.forEach((x, i) =>
-    rawSuspects.push({ id: `EFF-NEW-${i + 1}`, section: 'EFF-NEW', side: 'NEW', label: `[${x.category}] ${x.key}`, ...x })
+    rawSuspects.push({ id: `EFF-NEW-${i + 1}`, section: 'EFF-NEW', side: 'NEW', label: `[${x.category}] ${x.key}${formatCountDiff(x)}`, ...x })
   );
 
   const reduxActions = oldRes.effects.filter((e) => e.category === 'ReduxDispatch');
@@ -1320,37 +1414,82 @@ function computeCoverage(config, modulesDoc) {
   };
 }
 
-function loadDiagnosisJsonl(modName) {
-  const p = path.join(PARITY_DIR, 'diagnosis', `${modName}.jsonl`);
+function loadAllowedDiffs() {
   const map = new Map();
-  if (!fs.existsSync(p)) return map;
-  for (const line of fs.readFileSync(p, 'utf8').split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const obj = JSON.parse(trimmed);
-      if (obj && obj.id) map.set(obj.id, obj);
-    } catch {}
+  if (!fs.existsSync(ALLOWED_DIFFS_PATH)) return map;
+  const text = fs.readFileSync(ALLOWED_DIFFS_PATH, 'utf8');
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!/^\|\s*DIFF-/i.test(trimmed)) continue;
+    const cells = trimmed
+      .replace(/^\|/, '')
+      .replace(/\|$/, '')
+      .split('|')
+      .map((c) => c.trim());
+    if (cells.length < 5) continue;
+    const id = cells[0].toUpperCase();
+    map.set(id, {
+      id,
+      module: cells[1],
+      oldBehavior: cells[2],
+      newBehavior: cells[3],
+      reason: cells[4]
+    });
   }
   return map;
 }
 
-function orderedModules(modulesDoc) {
-  return [...(modulesDoc.modules || [])].sort((a, b) => (b.layer || 1) - (a.layer || 1));
+function validateAllowedDiffId(rawDiffId, modName, allowedDiffsMap = null) {
+  const diffId = typeof rawDiffId === 'string' ? rawDiffId.trim().toUpperCase() : '';
+  if (!diffId) {
+    return { ok: false, error: 'ALLOWED_DIFF 必须在 diffId 字段或 evidence 中提供已登记的 DIFF-xxx 编号' };
+  }
+  const allowedDiffs = allowedDiffsMap || loadAllowedDiffs();
+  const entry = allowedDiffs.get(diffId);
+  if (!entry) {
+    return { ok: false, error: `白名单 .parity/allowed-diffs.md 中未找到 ${diffId}` };
+  }
+  const modTargets = String(entry.module || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const matchesModule =
+    modTargets.includes(String(modName).toLowerCase()) ||
+    modTargets.includes('*') ||
+    modTargets.includes('all') ||
+    modTargets.includes('global');
+  if (!matchesModule) {
+    return { ok: false, error: `${diffId} 注册于模块 [${entry.module}]，不适用于 [${modName}]` };
+  }
+  return { ok: true, diffId, entry };
 }
 
-function getDirtyWorkspaceFiles() {
-  const out = tryGit(['status', '--porcelain', '-uall']);
-  if (!out) return [];
-  const files = [];
-  for (const line of out.split('\n')) {
-    if (!line.trim()) continue;
-    const filePart = line.slice(3).trim().replace(/^"|"$/g, '');
-    const cleanPath = filePart.includes(' -> ') ? filePart.split(' -> ')[1] : filePart;
-    if (cleanPath.startsWith('.parity/') || cleanPath === '.parity') continue;
-    files.push({ status: line.slice(0, 2), path: cleanPath });
+function loadDiagnosisJsonl(modName) {
+  const p = path.join(PARITY_DIR, 'diagnosis', `${modName}.jsonl`);
+  const byFp = new Map();
+  const byId = new Map();
+  for (const obj of readJsonl(p)) {
+    if (!obj || typeof obj !== 'object') continue;
+    if (obj.fp) byFp.set(obj.fp, obj);
+    if (obj.id) byId.set(obj.id, obj);
   }
-  return files;
+  return { byFp, byId };
+}
+
+function findDiagnosisRecord(recorded, item) {
+  if (!recorded || !item) return null;
+  if (item.fp && recorded.byFp.has(item.fp)) {
+    return recorded.byFp.get(item.fp);
+  }
+  if (item.id && recorded.byId.has(item.id)) {
+    const rec = recorded.byId.get(item.id);
+    if (!rec.fp) return rec;
+  }
+  return null;
+}
+
+function orderedModules(modulesDoc) {
+  return [...(modulesDoc.modules || [])].sort((a, b) => (b.layer || 1) - (a.layer || 1));
 }
 
 function fileBelongsToPaths(relFilePath, targetPaths) {
@@ -1363,7 +1502,7 @@ function fileBelongsToPaths(relFilePath, targetPaths) {
 
 function isTestFilePath(relFilePath) {
   const norm = relFilePath.split(path.sep).join('/');
-  return /\.(test|spec)\.[jt]sx?$/i.test(norm) || /(^|\/)(__tests__|tests?)\//i.test(norm);
+  return /\.(test|spec)\.(?:[jt]sx?|mjs)$/i.test(norm) || /(^|\/)(__tests__|tests?)\//i.test(norm);
 }
 
 function fileBelongsToModule(relFilePath, mod) {
@@ -1374,12 +1513,12 @@ function fileBelongsToModule(relFilePath, mod) {
   const normFile = relFilePath.split(path.sep).join('/').replace(/^\.\//, '');
   for (const tp of mod.newPaths || []) {
     const normTp = tp.split(path.sep).join('/').replace(/^\.\//, '');
-    const extMatch = normTp.match(/\.[jt]sx?$/i);
+    const extMatch = normTp.match(SOURCE_EXT_RE);
     if (!extMatch) continue;
     const dir = path.posix.dirname(normTp);
     const base = path.posix.basename(normTp, extMatch[0]).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const dirPrefix = dir === '.' ? '' : `${dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/`;
-    const siblingRe = new RegExp(`^${dirPrefix}(?:__tests__/)?${base}\\.(test|spec)\\.[jt]sx?$`, 'i');
+    const siblingRe = new RegExp(`^${dirPrefix}(?:__tests__/)?${base}\\.(test|spec)\\.(?:[jt]sx?|mjs)$`, 'i');
     if (siblingRe.test(normFile)) return true;
   }
   return false;
@@ -1388,9 +1527,17 @@ function fileBelongsToModule(relFilePath, mod) {
 function getSessionDirtyFiles(mod, modState, allDirty) {
   const preExisting = new Set(modState?.preFixDirtyFiles || []);
   if (modState?.status === 'FIXING') {
-    return allDirty.filter((d) => !preExisting.has(d.path));
+    return allDirty.filter(
+      (d) =>
+        !preExisting.has(d.path) &&
+        (fileBelongsToModule(d.path, mod) ||
+          isTestFilePath(d.path) ||
+          Boolean(d.origPath && (fileBelongsToModule(d.origPath, mod) || isTestFilePath(d.origPath))))
+    );
   }
-  return allDirty.filter((d) => fileBelongsToModule(d.path, mod));
+  return allDirty.filter(
+    (d) => fileBelongsToModule(d.path, mod) || Boolean(d.origPath && fileBelongsToModule(d.origPath, mod))
+  );
 }
 
 function isAllowedResumeDirtyFile(relFilePath, mod, preExistingSet) {
@@ -1398,17 +1545,6 @@ function isAllowedResumeDirtyFile(relFilePath, mod, preExistingSet) {
   if (fileBelongsToModule(relFilePath, mod)) return true;
   if (isTestFilePath(relFilePath)) return true;
   return false;
-}
-
-function detectCommitConvention() {
-  const gitCommitMsgHookPath = tryGit(['rev-parse', '--git-path', 'hooks/commit-msg']);
-  const hasCommitMsgHook = Boolean(
-    (gitCommitMsgHookPath && fs.existsSync(path.resolve(CWD, gitCommitMsgHookPath))) ||
-      fs.existsSync(path.resolve(CWD, '.husky/commit-msg'))
-  );
-  const recentLog = tryGit(['log', '-n', '5', '--no-merges', '--format=%s']) || '';
-  const recentCommitSubjects = recentLog.split('\n').map((s) => s.trim()).filter(Boolean);
-  return { hasCommitMsgHook, recentCommitSubjects };
 }
 
 // ============================================================================
@@ -1494,12 +1630,16 @@ function harvestV1Diagnoses(config, rules, modulesDoc, state, ledger, assumeFixe
     const verdictById = new Map();
     let currentSectionVerdict = null;
     for (const line of diagText.split('\n')) {
-      if (/EQUIVALENT|等价已核销/.test(line) && /^#{1,4}|^\d+\.\s*\*\*/.test(line.trim())) {
-        currentSectionVerdict = 'EQUIVALENT';
-      } else if (/MISSING|确认遗漏/.test(line) && /^#{1,4}|^\d+\.\s*\*\*/.test(line.trim())) {
-        currentSectionVerdict = 'MISSING';
-      } else if (/EXTRA|确认多出/.test(line) && /^#{1,4}|^\d+\.\s*\*\*/.test(line.trim())) {
-        currentSectionVerdict = 'EXTRA';
+      const trimmedLine = line.trim();
+      if (/^#{1,6}\s|^\d+\.\s*\*\*/.test(trimmedLine)) {
+        currentSectionVerdict = null;
+        if (/EQUIVALENT|等价已核销/.test(trimmedLine)) {
+          currentSectionVerdict = 'EQUIVALENT';
+        } else if (/MISSING|确认遗漏/.test(trimmedLine)) {
+          currentSectionVerdict = 'MISSING';
+        } else if (/EXTRA|确认多出/.test(trimmedLine)) {
+          currentSectionVerdict = 'EXTRA';
+        }
       }
 
       const idMatches = [...line.matchAll(/\b((?:API|EFF|DEC)-(?:OLD|NEW)-\d+|REDUX-\d+)\b/g)];
@@ -1577,6 +1717,7 @@ function harvestV1Diagnoses(config, rules, modulesDoc, state, ledger, assumeFixe
 
 function cmdInit(flags) {
   ensureDir(PARITY_DIR);
+  ensureToolDirGitignore(PARITY_DIR, 'parity');
   const detected = detectEnvironment(flags);
   const existingConfig = readJson(CONFIG_PATH, {});
   const config = { ...detected, ...existingConfig };
@@ -1704,42 +1845,72 @@ function cmdVerifyMap(flags = {}) {
   console.log(`✅ 模块映射校验通过: 老分支 ${cov.totalLegacy}/${cov.totalLegacy} (100%) 文件已全部覆盖，共 ${modulesDoc.modules.length} 个模块。`);
 }
 
-function autoPromoteLegacyBlocked(state) {
+function cmdDirtyCheck(flags = {}) {
+  const dirty = getDirtyWorkspaceFiles(CWD);
+  if (flags.json) {
+    console.log(JSON.stringify({ clean: dirty.length === 0, dirtyFiles: dirty }, null, 2));
+  } else if (dirty.length === 0) {
+    console.log('✅ 工作区干净（已忽略 .parity/ 与 .migrate/）。');
+  } else {
+    console.error(`❌ 检测到 ${dirty.length} 个未提交改动文件:`);
+    for (const d of dirty) {
+      console.error(`   - ${d.status} ${d.origPath ? `${d.origPath} -> ${d.path}` : d.path}`);
+    }
+  }
+  if (dirty.length > 0) process.exit(2);
+}
+
+function autoPromoteLegacyBlocked(state, opts = {}) {
+  const dryRun = Boolean(opts.dryRun);
   const promoted = [];
   for (const [name, st] of Object.entries(state.modules || {})) {
     if (st && st.status === 'BLOCKED' && !st.quarantineCount && !st.permanentBlocked) {
-      st.status = 'RETRY_LATER';
-      st.quarantineCount = 1;
-      st.migratedFromV20Blocked = true;
-      st.lastUpdated = new Date().toISOString();
-      appendHistory('AUTO_REQUEUE_V20_BLOCKED', {
-        module: name,
-        previousReason: st.blockReason || null
-      });
+      if (!dryRun) {
+        st.status = 'RETRY_LATER';
+        st.quarantineCount = 1;
+        st.migratedFromV20Blocked = true;
+        st.lastUpdated = new Date().toISOString();
+        appendHistory('AUTO_REQUEUE_V20_BLOCKED', {
+          module: name,
+          previousReason: st.blockReason || null
+        });
+      }
       promoted.push(name);
     }
   }
-  if (promoted.length > 0) {
+  if (!dryRun && promoted.length > 0) {
     writeJson(STATE_PATH, state);
   }
   return promoted;
 }
 
-function cmdStatus() {
+function cmdStatus(flags = {}) {
+  const dryRun = !flags.apply;
   const config = readJson(CONFIG_PATH, detectEnvironment());
   const modulesDoc = readJson(MODULES_PATH, { modules: [], deprecatedOldFiles: [] });
   const state = readJson(STATE_PATH, { modules: {} });
-  const promoted = autoPromoteLegacyBlocked(state);
-  const syncRes = syncLegacyUpstream(config, modulesDoc, state);
+  const promoted = autoPromoteLegacyBlocked(state, { dryRun });
+  const syncRes = syncLegacyUpstream(config, modulesDoc, state, null, { dryRun });
   const ledger = readJson(LEDGER_PATH, { fingerprints: {} });
   const cov = computeCoverage(config, modulesDoc);
 
-  console.log(`📊 迁移对账全局状态看板`);
+  console.log(`📊 迁移对账全局状态看板${dryRun ? '（只读预览，加 --apply 写入状态变更）' : ''}`);
   if (promoted.length > 0) {
-    console.log(`🔄 已自动将 ${promoted.length} 个 v2.0 遗留 BLOCKED 模块一次性迁入 RETRY_LATER 二刷队列: ${promoted.join(', ')}`);
+    console.log(
+      dryRun
+        ? `🔄 检测到 ${promoted.length} 个 v2.0 遗留 BLOCKED 模块可迁入 RETRY_LATER 二刷队列（传 --apply 执行）: ${promoted.join(', ')}`
+        : `🔄 已自动将 ${promoted.length} 个 v2.0 遗留 BLOCKED 模块一次性迁入 RETRY_LATER 二刷队列: ${promoted.join(', ')}`
+    );
   }
   if (syncRes.synced && syncRes.affectedModules?.length) {
-    console.log(`🆕 检测到老分支新增提交，已自动标记 ${syncRes.affectedModules.length} 个受影响模块待增量同步: ${syncRes.affectedModules.join(', ')}`);
+    console.log(
+      dryRun
+        ? `🆕 检测到老分支新增提交，待标记 ${syncRes.affectedModules.length} 个受影响模块（传 --apply 执行）: ${syncRes.affectedModules.join(', ')}`
+        : `🆕 检测到老分支新增提交，已自动标记 ${syncRes.affectedModules.length} 个受影响模块待增量同步: ${syncRes.affectedModules.join(', ')}`
+    );
+  }
+  if (syncRes.pendingBaselineInit) {
+    console.log(`ℹ️ 老分支水位线 lastLegacyHead 尚未初始化（传 --apply 写入 ${syncRes.legacyHead.slice(0, 7)}）。`);
   }
   console.log(`- 老分支文件覆盖率: ${cov.coveredLegacyCount}/${cov.totalLegacy} (${cov.totalLegacy ? Math.round((cov.coveredLegacyCount / cov.totalLegacy) * 100) : 0}%)`);
   if (cov.uncoveredNew.length > 0 || cov.ignoredNewCount > 0) {
@@ -1759,7 +1930,8 @@ function cmdStatus() {
   }
 }
 
-function computeNextAction() {
+function computeNextAction(flags = {}) {
+  const dryRun = Boolean(flags['dry-run']);
   if (!fs.existsSync(CONFIG_PATH)) {
     return { action: 'RUN_INIT', message: '尚未初始化 .parity/config.json，请先运行 init（支持 --round1-fixed 收编第一轮结果）。' };
   }
@@ -1767,7 +1939,7 @@ function computeNextAction() {
   const rules = readJson(RULES_PATH, DEFAULT_RULES);
   const modulesDoc = readJson(MODULES_PATH, { modules: [], deprecatedOldFiles: [] });
   const state = readJson(STATE_PATH, { modules: {} });
-  autoPromoteLegacyBlocked(state);
+  autoPromoteLegacyBlocked(state, { dryRun });
 
   // 1. Dirty workspace check
   const dirty = getDirtyWorkspaceFiles();
@@ -1799,7 +1971,7 @@ function computeNextAction() {
   }
 
   // 1.5. Detect upstream legacy branch updates automatically via lastLegacyHead watermark
-  syncLegacyUpstream(config, modulesDoc, state);
+  syncLegacyUpstream(config, modulesDoc, state, null, { dryRun });
 
   // 2. Project adaptation & 100% legacy file coverage gate
   const cov = computeCoverage(config, modulesDoc);
@@ -1894,19 +2066,21 @@ function computeNextAction() {
   }
 
   const blocked = mods.filter((m) => state.modules[m.name]?.status === 'BLOCKED').map((m) => m.name);
-  if (state.activeLegacySync) {
-    const completedSync = state.activeLegacySync;
-    config.lastLegacyHead = completedSync.toRev;
-    writeJson(CONFIG_PATH, config);
-    appendHistory('LEGACY_SYNC_COMPLETED', {
-      fromRev: completedSync.fromRev,
-      toRev: completedSync.toRev,
-      affectedModules: completedSync.affectedModules || []
-    });
-    delete state.activeLegacySync;
-    writeJson(STATE_PATH, state);
+  if (!dryRun) {
+    if (state.activeLegacySync) {
+      const completedSync = state.activeLegacySync;
+      config.lastLegacyHead = completedSync.toRev;
+      writeJson(CONFIG_PATH, config);
+      appendHistory('LEGACY_SYNC_COMPLETED', {
+        fromRev: completedSync.fromRev,
+        toRev: completedSync.toRev,
+        affectedModules: completedSync.affectedModules || []
+      });
+      delete state.activeLegacySync;
+      writeJson(STATE_PATH, state);
+    }
+    generateSummaryReport();
   }
-  generateSummaryReport();
   return {
     action: 'ALL_DONE',
     totalModules: mods.length,
@@ -1919,7 +2093,7 @@ function computeNextAction() {
 }
 
 function cmdNext(flags) {
-  const res = computeNextAction();
+  const res = computeNextAction(flags);
   if (flags.json) {
     console.log(JSON.stringify(res, null, 2));
     return;
@@ -2005,7 +2179,7 @@ function cmdAudit(modName) {
   });
 
   const recorded = loadDiagnosisJsonl(mod.name);
-  const pendingItems = diff.activeSuspects.filter((x) => !recorded.has(x.id));
+  const pendingItems = diff.activeSuspects.filter((x) => !findDiagnosisRecord(recorded, x));
   const tag = (x) => (x.inc ? '🔥**[老分支增量]** ' : '');
 
   const reportPath = path.join(PARITY_DIR, `${mod.name}-audit.md`);
@@ -2053,23 +2227,23 @@ function cmdAudit(modName) {
   if (diff.activeSuspects.length === 0) {
     state.modules[mod.name] = {
       ...(state.modules[mod.name] || {}),
-      status: 'VERIFIED',
+      status: 'FIXED',
+      zeroSuspectAudit: true,
       missingCount: 0,
       extraCount: 0,
       equivalentCount: diff.exempted.length,
       autoMatchedCount: diff.autoMatchedCount,
-      note: 'AST 与指纹账本 100% 匹配零疑点',
-      verifiedAt: new Date().toISOString(),
+      note: 'AST 与指纹账本 100% 匹配零疑点，待独立裁判 recheck 复审封板',
       lastUpdated: new Date().toISOString()
     };
     writeJson(STATE_PATH, state);
-    appendHistory('AUTO_VERIFIED', {
+    appendHistory('AUDIT_ZERO_SUSPECT_FIXED', {
       module: mod.name,
       layer: mod.layer || 1,
       autoMatched: diff.autoMatchedCount,
       ledgerExempted: diff.exempted.length
     });
-    console.log(`✅ [${mod.name}] 零待查疑点（自动匹配 ${diff.autoMatchedCount} + 账本免审 ${diff.exempted.length}），直接盖章 VERIFIED！`);
+    console.log(`✅ [${mod.name}] 零待查疑点（自动匹配 ${diff.autoMatchedCount} + 账本免审 ${diff.exempted.length}），已标记为 FIXED 等待独立裁判 RUN_RECHECK 复审封板。`);
     return;
   }
 
@@ -2105,39 +2279,85 @@ function cmdDiagnose(modName, flags) {
   const activeRunPath = path.join(PARITY_DIR, 'snapshots', `${modName}-active-audit.json`);
   const activeAudit = readJson(activeRunPath, { items: [] });
   const itemById = new Map(activeAudit.items.map((x) => [x.id, x]));
+  const itemByFp = new Map(activeAudit.items.filter((x) => x.fp).map((x) => [x.fp, x]));
+  const allowedDiffs = loadAllowedDiffs();
 
   const rawText = fs.readFileSync(path.resolve(CWD, inputFile), 'utf8').trim();
   let entries = [];
   if (rawText.startsWith('[')) {
-    entries = JSON.parse(rawText);
+    try {
+      const parsed = JSON.parse(rawText);
+      if (!Array.isArray(parsed)) throw new Error('JSON 根节点必须是数组');
+      entries = parsed;
+    } catch (err) {
+      console.error(`❌ 诊断 JSON 解析失败 (${inputFile}): ${err.message}`);
+      process.exit(2);
+    }
   } else {
-    entries = rawText.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+    const lines = rawText.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (!trimmed) continue;
+      try {
+        entries.push(JSON.parse(trimmed));
+      } catch (err) {
+        console.error(`❌ 诊断 JSONL 第 ${i + 1} 行解析失败 (${inputFile}): ${err.message}`);
+        process.exit(2);
+      }
+    }
   }
 
-  const validVerdicts = new Set(['MISSING', 'EXTRA', 'EQUIVALENT', 'ALLOWED_DIFF']);
+  const validated = [];
+  for (const e of entries) {
+    if (!e || typeof e !== 'object' || (!e.id && !e.fp) || !VALID_VERDICTS.has(e.verdict)) {
+      console.error(`❌ 条目格式非法（需含 id/fp 与 verdict ∈ MISSING|EXTRA|EQUIVALENT|ALLOWED_DIFF）: ${JSON.stringify(e)}`);
+      process.exit(2);
+    }
+    if (!e.evidence || String(e.evidence).trim().length < 3) {
+      console.error(`❌ 条目 [${e.id || e.fp}] 缺少代码位置证据 (evidence 字段必填文件:行号)`);
+      process.exit(2);
+    }
+    const srcItem = (e.fp && itemByFp.get(e.fp)) || (e.id && itemById.get(e.id)) || null;
+    if (!srcItem) {
+      console.error(`❌ 条目 [${e.id || e.fp}] 未匹配到当前模块 [${modName}] 的任何活跃疑点`);
+      process.exit(2);
+    }
+    let resolvedDiffId = null;
+    if (e.verdict === 'ALLOWED_DIFF') {
+      const candidateId =
+        (typeof e.diffId === 'string' && e.diffId.trim()) ||
+        (String(e.evidence).match(/\b(DIFF-\d+)\b/i)?.[1] || '');
+      const check = validateAllowedDiffId(candidateId, modName, allowedDiffs);
+      if (!check.ok) {
+        console.error(`❌ 条目 [${e.id || srcItem.id}] ALLOWED_DIFF 校验失败: ${check.error}`);
+        process.exit(2);
+      }
+      resolvedDiffId = check.diffId;
+    }
+    validated.push({ e, srcItem, resolvedDiffId });
+  }
+
   const jsonlPath = path.join(PARITY_DIR, 'diagnosis', `${modName}.jsonl`);
   ensureDir(path.dirname(jsonlPath));
   const ledger = readJson(LEDGER_PATH, { fingerprints: {} });
 
   let appended = 0;
-  for (const e of entries) {
-    if (!e.id || !validVerdicts.has(e.verdict)) {
-      console.error(`❌ 条目格式非法（需含 id 与 verdict ∈ MISSING|EXTRA|EQUIVALENT|ALLOWED_DIFF）: ${JSON.stringify(e)}`);
-      process.exit(2);
-    }
-    if (!e.evidence || String(e.evidence).trim().length < 3) {
-      console.error(`❌ 条目 [${e.id}] 缺少代码位置证据 (evidence 字段必填文件:行号)`);
-      process.exit(2);
-    }
-    fs.appendFileSync(jsonlPath, JSON.stringify({ ...e, recordedAt: new Date().toISOString() }) + '\n', 'utf8');
+  for (const { e, srcItem, resolvedDiffId } of validated) {
+    const rec = {
+      ...e,
+      fp: srcItem.fp,
+      ...(resolvedDiffId ? { diffId: resolvedDiffId } : {}),
+      recordedAt: new Date().toISOString()
+    };
+    fs.appendFileSync(jsonlPath, JSON.stringify(rec) + '\n', 'utf8');
     appended++;
 
-    const srcItem = itemById.get(e.id);
-    if (srcItem && (e.verdict === 'EQUIVALENT' || e.verdict === 'ALLOWED_DIFF')) {
+    if (e.verdict === 'EQUIVALENT' || e.verdict === 'ALLOWED_DIFF') {
       ledger.fingerprints[srcItem.fp] = {
         verdict: e.verdict,
         module: modName,
         evidence: e.evidence,
+        ...(resolvedDiffId ? { diffId: resolvedDiffId } : {}),
         updatedAt: new Date().toISOString()
       };
     }
@@ -2156,7 +2376,7 @@ function cmdVerifyDiagnosis(modName) {
   const activeAudit = readJson(activeRunPath, { items: [] });
   const recorded = loadDiagnosisJsonl(modName);
 
-  const missingIds = activeAudit.items.map((x) => x.id).filter((id) => !recorded.has(id));
+  const missingIds = activeAudit.items.filter((x) => !findDiagnosisRecord(recorded, x)).map((x) => x.id);
   if (missingIds.length > 0) {
     console.error(`❌ 诊断覆盖率未达 100%！仍有 ${missingIds.length}/${activeAudit.items.length} 条疑点 ID 未提交结论:`);
     console.error(`   缺失 ID: ${missingIds.join(', ')}`);
@@ -2165,7 +2385,11 @@ function cmdVerifyDiagnosis(modName) {
 
   const byVerdict = { MISSING: [], EXTRA: [], EQUIVALENT: [], ALLOWED_DIFF: [] };
   for (const item of activeAudit.items) {
-    const rec = recorded.get(item.id);
+    const rec = findDiagnosisRecord(recorded, item);
+    if (!rec || !VALID_VERDICTS.has(rec.verdict)) {
+      console.error(`❌ 条目 [${item.id}] 的诊断结论 verdict 非法: ${JSON.stringify(rec?.verdict)}`);
+      process.exit(2);
+    }
     byVerdict[rec.verdict].push({ item, rec });
   }
 
@@ -2196,12 +2420,12 @@ function cmdVerifyDiagnosis(modName) {
   const needsCodeFix = byVerdict.MISSING.length + byVerdict.EXTRA.length > 0;
   state.modules[modName] = {
     ...(state.modules[modName] || {}),
-    status: needsCodeFix ? 'AUDITED' : 'VERIFIED',
+    status: needsCodeFix ? 'AUDITED' : 'FIXED',
+    needsCodeFix,
     missingCount: byVerdict.MISSING.length,
     extraCount: byVerdict.EXTRA.length,
     equivalentCount: byVerdict.EQUIVALENT.length,
     allowedDiffCount: byVerdict.ALLOWED_DIFF.length,
-    ...(needsCodeFix ? {} : { verifiedAt: new Date().toISOString() }),
     lastUpdated: new Date().toISOString()
   };
   writeJson(STATE_PATH, state);
@@ -2216,7 +2440,152 @@ function cmdVerifyDiagnosis(modName) {
   });
 
   console.log(`✅ [${modName}] 100% 疑点 ID 核销校验通过 -> ${diagMdPath}`);
-  console.log(`   状态流转: ${needsCodeFix ? `AUDITED (待修 MISSING:${byVerdict.MISSING.length}, EXTRA:${byVerdict.EXTRA.length})` : 'VERIFIED (零差异直接封板)'}`);
+  console.log(
+    `   状态流转: ${
+      needsCodeFix
+        ? `AUDITED (待修 MISSING:${byVerdict.MISSING.length}, EXTRA:${byVerdict.EXTRA.length})`
+        : 'FIXED (全量等价/豁免，待独立裁判 RUN_RECHECK 复审封板)'
+    }`
+  );
+}
+
+const SHELL_METACHAR_RE = /(?:;|&&|\|\||\||`|\$\(|>|<|\r|\n)/;
+
+function tokenizeCommand(cmdStr) {
+  const tokens = [];
+  let cur = '';
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < cmdStr.length; i++) {
+    const ch = cmdStr[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = '';
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (quote) throw makeCliError('测试命令存在未闭合引号', 1);
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function stripAnsiCodes(str) {
+  return String(str || '').replace(/\x1b\[[0-9;]*m/g, '');
+}
+
+function parsePassedTestCount(outputText) {
+  const clean = stripAnsiCodes(outputText);
+  const patterns = [
+    /Tests:\s*.*?\b(\d+)\s+passed\b/i,
+    /\bTests\s+.*?\b(\d+)\s+passed\b/i,
+    /\bPassed\s+(\d+)\s+tests?\b/i,
+    /test files?\s*\|\s*(\d+)\s+passed\b/i,
+    /^(?:#|ℹ)\s*pass\s+(\d+)\b/im,
+    /\b(\d+)\s+passing\b/i
+  ];
+  for (const re of patterns) {
+    const m = clean.match(re);
+    if (m) return Number(m[1]);
+  }
+  return 0;
+}
+
+function cmdRunTests(modName, flags = {}, passthrough = []) {
+  requireModule(modName);
+  let argv = [];
+  if (Array.isArray(passthrough) && passthrough.length > 0) {
+    argv = [...passthrough];
+  } else if (typeof flags.cmd === 'string' && flags.cmd.trim()) {
+    if (SHELL_METACHAR_RE.test(flags.cmd)) {
+      throw makeCliError('拒绝执行含 shell 元字符的 --cmd 命令（禁止 ; && || | ` $( > < 换行）', 1);
+    }
+    argv = tokenizeCommand(flags.cmd.trim());
+  } else {
+    throw makeCliError("用法: parity.mjs run-tests <module> --cmd '<command>' 或 parity.mjs run-tests <module> -- <argv...>", 1);
+  }
+  if (argv.length === 0) {
+    throw makeCliError('测试命令不能为空', 1);
+  }
+
+  let bin = argv[0];
+  let args = argv.slice(1);
+  const needsWinCmdWrap =
+    process.platform === 'win32' && /\.(cmd|bat)$|^(npm|npx)$/i.test(bin);
+  if (needsWinCmdWrap) {
+    for (const tok of argv) {
+      if (SHELL_METACHAR_RE.test(tok)) {
+        throw makeCliError('拒绝在 Windows ComSpec 中传递含 shell 元字符的参数', 1);
+      }
+    }
+    const comSpec = process.env.ComSpec || 'cmd.exe';
+    args = ['/d', '/s', '/c', bin, ...args];
+    bin = comSpec;
+  }
+
+  const res = spawnSync(bin, args, {
+    cwd: CWD,
+    shell: false,
+    encoding: 'utf8',
+    maxBuffer: 20 * 1024 * 1024
+  });
+  if (res.error) {
+    throw makeCliError(`执行测试命令失败: ${res.error.message}`, 1);
+  }
+  const stdout = res.stdout || '';
+  const stderr = res.stderr || '';
+  if (stdout) process.stdout.write(stdout);
+  if (stderr) process.stderr.write(stderr);
+
+  const exitCode = typeof res.status === 'number' ? res.status : 1;
+  const passedCount = parsePassedTestCount(`${stdout}\n${stderr}`);
+  const head = tryGit(['rev-parse', 'HEAD']) || null;
+  const receiptPath = path.join(PARITY_DIR, 'snapshots', `${modName}-test-receipt.json`);
+  const receipt = {
+    module: modName,
+    head,
+    command: argv.join(' '),
+    exitCode,
+    passedCount,
+    ranAt: new Date().toISOString()
+  };
+  writeJson(receiptPath, receipt);
+  appendHistory('TEST_RECEIPT_RECORDED', {
+    module: modName,
+    head,
+    exitCode,
+    passedCount
+  });
+
+  if (exitCode !== 0) {
+    console.error(`❌ [${modName}] 测试命令退出码非零 (${exitCode})，回执已写入 ${receiptPath}`);
+    process.exit(exitCode);
+  }
+  if (passedCount === 0) {
+    console.error(`❌ [${modName}] 未检测到通过的测试用例 (passedCount=0)，回执已写入 ${receiptPath}`);
+    process.exit(2);
+  }
+  console.log(`✅ [${modName}] 测试通过 (${passedCount} passed)，回执已写入 .parity/snapshots/${modName}-test-receipt.json`);
 }
 
 function cmdStartFix(modName) {
@@ -2426,25 +2795,61 @@ function cmdMarkVerified(modName, flags = {}) {
     process.exit(2);
   }
 
+  const config = readJson(CONFIG_PATH, detectEnvironment());
   const state = readJson(STATE_PATH, { modules: {} });
   const prevState = state.modules[modName] || {};
+  if (prevState.status !== 'FIXED') {
+    console.error(`❌ [${modName}] 当前状态为 [${prevState.status || 'PENDING'}]，mark-verified 硬要求状态必须为 FIXED。`);
+    process.exit(2);
+  }
+
   const currentHead = tryGit(['rev-parse', 'HEAD']) || null;
   const recheckSnapPath = path.join(PARITY_DIR, 'snapshots', `${modName}-active-recheck.json`);
-  const hasRecheckSnap = fs.existsSync(recheckSnapPath);
-
-  if (prevState.status === 'FIXED' && !hasRecheckSnap) {
+  if (!fs.existsSync(recheckSnapPath)) {
     console.error(`❌ 尚未找到 [${modName}] 的 recheck 快照，请先运行 parity.mjs recheck ${modName}。`);
     process.exit(2);
   }
 
   const recheckSnap = readJson(recheckSnapPath, { items: [], newlyIntroduced: [], residualUnresolved: [] });
-  if (prevState.status === 'FIXED' && recheckSnap.head && currentHead && recheckSnap.head !== currentHead) {
-    console.error(`❌ [${modName}] 的 recheck 快照已过期（快照 HEAD: ${recheckSnap.head.slice(0, 7)}，当前 HEAD: ${currentHead.slice(0, 7)}），请重新运行 parity.mjs recheck ${modName}。`);
+  if (currentHead && (!recheckSnap.head || recheckSnap.head !== currentHead)) {
+    console.error(`❌ [${modName}] 的 recheck 快照已过期（快照 HEAD: ${recheckSnap.head ? recheckSnap.head.slice(0, 7) : 'missing'}，当前 HEAD: ${currentHead.slice(0, 7)}），请重新运行 parity.mjs recheck ${modName}。`);
     process.exit(2);
+  }
+
+  if (config.unitTest?.framework && config.unitTest.framework !== 'none') {
+    const receiptPath = flags['test-receipt']
+      ? path.resolve(CWD, flags['test-receipt'])
+      : path.join(PARITY_DIR, 'snapshots', `${modName}-test-receipt.json`);
+    if (!fs.existsSync(receiptPath)) {
+      console.error(`❌ [${modName}] 缺少单测执行回执 (${receiptPath})，请先运行 parity.mjs run-tests ${modName} --cmd '<test-cmd>'。`);
+      process.exit(2);
+    }
+    const receipt = readJson(receiptPath, {});
+    if (
+      receipt.module !== modName ||
+      (currentHead && receipt.head !== currentHead) ||
+      receipt.exitCode !== 0 ||
+      !(typeof receipt.passedCount === 'number' && receipt.passedCount > 0)
+    ) {
+      console.error(
+        `❌ [${modName}] 单测回执校验失败: module=${receipt.module}, head=${receipt.head || 'missing'} (期望 ${currentHead || 'any'}), exitCode=${receipt.exitCode}, passedCount=${receipt.passedCount}`
+      );
+      process.exit(2);
+    }
   }
 
   const newlyIntro = recheckSnap.newlyIntroduced || [];
   const ackNew = typeof flags['ack-new'] === 'string' ? flags['ack-new'].trim() : '';
+  const explicitDiffId = typeof flags['diff-id'] === 'string' ? flags['diff-id'].trim() : '';
+  if (explicitDiffId || /\bALLOWED_DIFF\b/i.test(ackNew)) {
+    const candidateDiffId = explicitDiffId || (ackNew.match(/\b(DIFF-\d+)\b/i)?.[1] || '');
+    const check = validateAllowedDiffId(candidateDiffId, modName, loadAllowedDiffs());
+    if (!check.ok) {
+      console.error(`❌ [${modName}] ALLOWED_DIFF 白名单校验失败: ${check.error}`);
+      process.exit(2);
+    }
+  }
+
   if (newlyIntro.length > 0 && ackNew.length < 3) {
     const ids = newlyIntro.map((x) => x.id).join(', ');
     console.error(`❌ recheck 检测到 ${newlyIntro.length} 处修复后新冒出的差异 (${ids})；若确认为老分支等价实现或已豁免，请传 --ack-new '<具体原因与证据>'，否则请运行 reopen 打回补修。`);
@@ -2524,8 +2929,8 @@ function cmdReopen(modName, flags) {
   const attempts = (prev.reopenAttempts || 0) + 1;
 
   if (attempts > 2) {
-    console.warn(`⚠️ [${modName}] 已连续打回超过 2 次，自动转为隔离阻塞 (quarantine) 防止死循环。`);
-    cmdQuarantine(modName, { reason: `连续 ${attempts} 次未通过交叉验证: ${reason}` });
+    console.warn(`⚠️ [${modName}] 已连续打回超过 2 次，自动转为永久隔离阻塞 (BLOCKED) 防止死循环。`);
+    cmdQuarantine(modName, { reason: `连续 ${attempts} 次未通过交叉验证: ${reason}`, permanent: true });
     return;
   }
 
@@ -2568,39 +2973,63 @@ function cmdQuarantine(modName, flags) {
   const trackedModified = allDirty.filter((d) => d.status !== '??' && d.status[0] !== 'A');
   const untrackedOnly = allDirty.filter((d) => d.status === '??');
 
+  const trackedPathsSet = new Set();
+  const renameDestToRemove = [];
+  for (const d of trackedModified) {
+    if (d.origPath) {
+      trackedPathsSet.add(d.origPath);
+      trackedPathsSet.add(d.path);
+      if (d.path !== d.origPath) renameDestToRemove.push(d.path);
+    } else {
+      trackedPathsSet.add(d.path);
+    }
+  }
+  const trackedPaths = [...trackedPathsSet];
+
+  const patchAbs = path.join(QUARANTINE_DIR, `${modName}.patch`);
+  const patchTmp = `${patchAbs}.new`;
   let savedPatch = null;
-  if (trackedModified.length > 0) {
-    const trackedPaths = trackedModified.map((d) => d.path);
-    const diffPatch = tryGit(['diff', 'HEAD', '--', ...trackedPaths]);
+  if (trackedPaths.length > 0) {
+    const diffPatch = requireGit(['diff', 'HEAD', '--', ...trackedPaths]);
     if (diffPatch) {
-      const patchAbs = path.join(QUARANTINE_DIR, `${modName}.patch`);
-      fs.writeFileSync(patchAbs, diffPatch + '\n', 'utf8');
+      fs.writeFileSync(patchTmp, diffPatch + '\n', 'utf8');
+      fs.renameSync(patchTmp, patchAbs);
       savedPatch = `.parity/quarantine/${modName}.patch`;
     }
-    tryGit(['reset', 'HEAD', '--', ...trackedPaths]);
-    tryGit(['checkout', '--', ...trackedPaths]);
-  }
-
-  if (stagedNew.length > 0) {
-    tryGit(['reset', 'HEAD', '--', ...stagedNew.map((d) => d.path)]);
   }
 
   const allUntracked = [...stagedNew, ...untrackedOnly];
+  const backupRoot = path.join(QUARANTINE_DIR, `${modName}-untracked`);
+  const backupNew = `${backupRoot}.new`;
+  const backupOld = `${backupRoot}.old`;
   let savedUntrackedDir = null;
   if (allUntracked.length > 0) {
-    const backupRoot = path.join(QUARANTINE_DIR, `${modName}-untracked`);
-    fs.rmSync(backupRoot, { recursive: true, force: true });
-    ensureDir(backupRoot);
-    for (const u of allUntracked) {
-      const absSrc = path.resolve(CWD, u.path);
-      const absDest = path.join(backupRoot, u.path);
-      if (fs.existsSync(absSrc)) {
-        ensureDir(path.dirname(absDest));
-        fs.cpSync(absSrc, absDest, { recursive: true });
-        fs.rmSync(absSrc, { recursive: true, force: true });
+    fs.rmSync(backupNew, { recursive: true, force: true });
+    ensureDir(backupNew);
+    try {
+      for (const u of allUntracked) {
+        const absSrc = path.resolve(CWD, u.path);
+        const absDest = path.join(backupNew, u.path);
+        if (fs.existsSync(absSrc)) {
+          ensureDir(path.dirname(absDest));
+          fs.cpSync(absSrc, absDest, { recursive: true });
+        }
       }
+      fs.rmSync(backupOld, { recursive: true, force: true });
+      const hadOldBackup = fs.existsSync(backupRoot);
+      if (hadOldBackup) fs.renameSync(backupRoot, backupOld);
+      try {
+        fs.renameSync(backupNew, backupRoot);
+      } catch (swapErr) {
+        if (hadOldBackup && fs.existsSync(backupOld)) fs.renameSync(backupOld, backupRoot);
+        throw swapErr;
+      }
+      fs.rmSync(backupOld, { recursive: true, force: true });
+      savedUntrackedDir = `.parity/quarantine/${modName}-untracked`;
+    } catch (err) {
+      fs.rmSync(backupNew, { recursive: true, force: true });
+      throw err;
     }
-    savedUntrackedDir = `.parity/quarantine/${modName}-untracked`;
   }
 
   // Stale patch & untracked backup hygiene
@@ -2609,8 +3038,6 @@ function cmdQuarantine(modName, flags) {
     const prevPatchAbs = path.resolve(CWD, prev.patchFile);
     if (fs.existsSync(prevPatchAbs) && tryGit(['apply', '--check', prevPatchAbs]) !== null) {
       effectivePatchFile = prev.patchFile;
-    } else if (fs.existsSync(prevPatchAbs)) {
-      fs.rmSync(prevPatchAbs, { force: true });
     }
   }
 
@@ -2622,8 +3049,6 @@ function cmdQuarantine(modName, flags) {
       const hasUntrackedEntry = relFiles.some((rel) => tryGit(['ls-files', '--error-unmatch', rel]) === null);
       if (hasUntrackedEntry) {
         effectiveUntrackedDir = prev.untrackedBackupDir;
-      } else {
-        fs.rmSync(prevDirAbs, { recursive: true, force: true });
       }
     }
   }
@@ -2631,36 +3056,86 @@ function cmdQuarantine(modName, flags) {
   const currentHead = tryGit(['rev-parse', 'HEAD']) || null;
   const resetBaseHead = !prev.baseHeadBeforeFix || prev.baseHeadBeforeFix === currentHead;
   const isAuthBlocked = Boolean(flags['auth-blocked']);
+  const rolledBackFiles = allDirty.map((d) => d.path);
+
+  const qCount = isAuthBlocked ? prev.quarantineCount || 1 : (prev.quarantineCount || 0) + 1;
+  const isFinalBlocked = !isAuthBlocked && (Boolean(flags.permanent) || qCount >= 2);
+  const nextStatus = isAuthBlocked ? 'RETRY_LATER' : isFinalBlocked ? 'BLOCKED' : 'RETRY_LATER';
+
+  const blockHistory = [
+    ...(prev.blockHistory || []),
+    {
+      attempt: qCount,
+      status: nextStatus,
+      ...(isAuthBlocked ? { authBlocked: true } : {}),
+      reason,
+      at: new Date().toISOString()
+    }
+  ];
+
+  // Persist state.json atomically BEFORE destructive git reset/checkout/rmSync
+  state.modules[modName] = {
+    ...prev,
+    status: nextStatus,
+    quarantineCount: qCount,
+    permanentBlocked: isAuthBlocked ? false : Boolean(flags.permanent),
+    authBlocked: isAuthBlocked,
+    blockReason: reason,
+    blockHistory,
+    patchFile: effectivePatchFile,
+    untrackedBackupDir: effectiveUntrackedDir,
+    rolledBackFiles,
+    preFixDirtyFiles: null,
+    ...(resetBaseHead ? { baseHeadBeforeFix: null } : {}),
+    lastUpdated: new Date().toISOString()
+  };
+  writeJson(STATE_PATH, state);
+
+  // Destructive workspace rollback (uses requireGit so failures are never swallowed)
+  if (trackedPaths.length > 0) {
+    requireGit(['reset', 'HEAD', '--', ...trackedPaths]);
+    const headTrackedOut = requireGit(['ls-tree', '--name-only', 'HEAD', '--', ...trackedPaths]);
+    const headTracked = headTrackedOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    if (headTracked.length > 0) {
+      requireGit(['checkout', 'HEAD', '--', ...headTracked]);
+    }
+    const headSet = new Set(headTracked);
+    for (const relDest of renameDestToRemove) {
+      if (!headSet.has(relDest)) {
+        fs.rmSync(path.resolve(CWD, relDest), { recursive: true, force: true });
+      }
+    }
+  }
+
+  if (stagedNew.length > 0) {
+    requireGit(['reset', 'HEAD', '--', ...stagedNew.map((d) => d.path)]);
+  }
+
+  for (const u of allUntracked) {
+    const absSrc = path.resolve(CWD, u.path);
+    if (fs.existsSync(absSrc)) {
+      fs.rmSync(absSrc, { recursive: true, force: true });
+    }
+  }
+
+  // Clean up truly stale backups only after rollback succeeded
+  if (!savedPatch && !effectivePatchFile && prev.patchFile) {
+    const prevPatchAbs = path.resolve(CWD, prev.patchFile);
+    if (fs.existsSync(prevPatchAbs)) fs.rmSync(prevPatchAbs, { force: true });
+  }
+  if (!savedUntrackedDir && !effectiveUntrackedDir && prev.untrackedBackupDir) {
+    const prevDirAbs = path.resolve(CWD, prev.untrackedBackupDir);
+    if (fs.existsSync(prevDirAbs)) fs.rmSync(prevDirAbs, { recursive: true, force: true });
+  }
 
   if (isAuthBlocked) {
-    const attemptNum = prev.quarantineCount || 1;
-    const blockHistory = [
-      ...(prev.blockHistory || []),
-      { attempt: attemptNum, status: 'RETRY_LATER', authBlocked: true, reason, at: new Date().toISOString() }
-    ];
-    state.modules[modName] = {
-      ...prev,
-      status: 'RETRY_LATER',
-      quarantineCount: attemptNum,
-      permanentBlocked: false,
-      authBlocked: true,
-      blockReason: reason,
-      blockHistory,
-      patchFile: effectivePatchFile,
-      untrackedBackupDir: effectiveUntrackedDir,
-      rolledBackFiles: allDirty.map((d) => d.path),
-      preFixDirtyFiles: null,
-      ...(resetBaseHead ? { baseHeadBeforeFix: null } : {}),
-      lastUpdated: new Date().toISOString()
-    };
-    writeJson(STATE_PATH, state);
     appendHistory('AUTH_BLOCKED_DEFERRED', {
       module: modName,
-      attempt: attemptNum,
+      attempt: qCount,
       patchFile: effectivePatchFile,
       untrackedBackupDir: effectiveUntrackedDir,
       reason,
-      rolledBackFiles: allDirty.map((d) => d.path)
+      rolledBackFiles
     });
     const modulesDoc = readJson(MODULES_PATH, { modules: [], deprecatedOldFiles: [], ignoredNewFiles: [] });
     syncBlockedReport(state, modulesDoc);
@@ -2670,32 +3145,6 @@ function cmdQuarantine(modName, flags) {
     return;
   }
 
-  const qCount = (prev.quarantineCount || 0) + 1;
-  const isFinalBlocked = Boolean(flags.permanent) || qCount >= 2;
-  const nextStatus = isFinalBlocked ? 'BLOCKED' : 'RETRY_LATER';
-
-  const blockHistory = [
-    ...(prev.blockHistory || []),
-    { attempt: qCount, status: nextStatus, reason, at: new Date().toISOString() }
-  ];
-
-  state.modules[modName] = {
-    ...prev,
-    status: nextStatus,
-    quarantineCount: qCount,
-    permanentBlocked: Boolean(flags.permanent),
-    authBlocked: false,
-    blockReason: reason,
-    blockHistory,
-    patchFile: effectivePatchFile,
-    untrackedBackupDir: effectiveUntrackedDir,
-    rolledBackFiles: allDirty.map((d) => d.path),
-    preFixDirtyFiles: null,
-    ...(resetBaseHead ? { baseHeadBeforeFix: null } : {}),
-    lastUpdated: new Date().toISOString()
-  };
-  writeJson(STATE_PATH, state);
-
   appendHistory(isFinalBlocked ? 'QUARANTINED_FINAL' : 'DEFERRED_FOR_RETRY', {
     module: modName,
     attempt: qCount,
@@ -2703,7 +3152,7 @@ function cmdQuarantine(modName, flags) {
     patchFile: effectivePatchFile,
     untrackedBackupDir: effectiveUntrackedDir,
     reason,
-    rolledBackFiles: allDirty.map((d) => d.path)
+    rolledBackFiles
   });
 
   const modulesDoc = readJson(MODULES_PATH, { modules: [], deprecatedOldFiles: [], ignoredNewFiles: [] });
@@ -2908,11 +3357,31 @@ function cmdUnblockPlan(flags) {
   console.log(`- 队列 3 [DEEP_LOGIC]: ${queues.DEEP_LOGIC.map((x) => x.name).join(', ') || '无'}`);
 }
 
-function cmdRestorePatch(modName) {
+function cmdRestorePatch(modName, flags = {}) {
   requireModule(modName);
   const patchAbs = path.join(QUARANTINE_DIR, `${modName}.patch`);
   const backupRoot = path.join(QUARANTINE_DIR, `${modName}-untracked`);
   let restoredSomething = false;
+
+  // Check for conflicting untracked destination files BEFORE mutating workspace
+  if (fs.existsSync(backupRoot) && !flags.force) {
+    const conflicts = [];
+    for (const rel of collectFilesRecursive(backupRoot)) {
+      const srcAbs = path.join(backupRoot, rel);
+      const destAbs = path.resolve(CWD, rel);
+      if (fs.existsSync(destAbs)) {
+        const srcBuf = fs.readFileSync(srcAbs);
+        const destBuf = fs.readFileSync(destAbs);
+        if (!srcBuf.equals(destBuf)) conflicts.push(rel);
+      }
+    }
+    if (conflicts.length > 0) {
+      console.error(`❌ 恢复未跟踪备份存在文件冲突（目标文件已存在且内容不同），已中止避免静默覆盖:`);
+      for (const c of conflicts) console.error(`   - ${c}`);
+      console.error(`   如需强制覆盖，请追加 --force 参数。`);
+      process.exit(3);
+    }
+  }
 
   if (fs.existsSync(patchAbs)) {
     if (tryGit(['apply', '--reverse', '--check', patchAbs]) !== null) {
@@ -3117,6 +3586,19 @@ function cmdSyncLegacy(flags) {
   console.log('   下一步：新开对话发 /parity-auto 即可自动增量同步受影响模块。');
 }
 
+function redactSensitiveSnippet(raw) {
+  return String(raw || '')
+    .replace(/\bBearer\s+[^\s'",;)}]+/gi, 'Bearer [REDACTED]')
+    .replace(
+      /\b(authorization|password|passwd|secret|api_?key|token|cookie)(['"]?\s*[:=]\s*)(['"])[^'"]*\3/gi,
+      '$1$2$3[REDACTED]$3'
+    )
+    .replace(
+      /\b(authorization|password|passwd|secret|api_?key|token|cookie)(['"]?\s*[:=]\s*)(?!['"])[^\s,;)}]+/gi,
+      '$1$2[REDACTED]'
+    );
+}
+
 function cmdPreflight(flags = {}) {
   const ts = loadTypeScript();
   const config = readJson(CONFIG_PATH, detectEnvironment());
@@ -3124,10 +3606,23 @@ function cmdPreflight(flags = {}) {
   const modulesDoc = readJson(MODULES_PATH, { modules: [], deprecatedOldFiles: [], ignoredNewFiles: [] });
   const httpCalleeRe = new RegExp(rules.httpCalleeRegex, 'i');
   const detectedStack = detectStack(CWD);
-  const requestedStack = typeof flags.stack === 'string' ? flags.stack.toLowerCase() : detectedStack.framework;
-  const runReactRules = requestedStack === 'react' || requestedStack === 'all' || requestedStack === 'vanilla';
-  const runVueRules = requestedStack === 'vue' || requestedStack === 'all';
-  const runOpenWcRules = requestedStack === 'openwc' || requestedStack === 'all';
+  const detectedFrameworks =
+    Array.isArray(detectedStack.frameworks) && detectedStack.frameworks.length
+      ? detectedStack.frameworks
+      : [detectedStack.framework];
+  const requestedList = (
+    typeof flags.stack === 'string' && flags.stack.trim()
+      ? flags.stack.split(',')
+      : detectedFrameworks
+  )
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const requestedStackSet = new Set(requestedList);
+  const requestedStack = requestedList.join(',') || detectedStack.framework;
+  const runAll = requestedStackSet.has('all');
+  const runReactRules = runAll || requestedStackSet.has('react') || requestedStackSet.has('vanilla');
+  const runVueRules = runAll || requestedStackSet.has('vue');
+  const runOpenWcRules = runAll || requestedStackSet.has('openwc');
 
   const fileToModule = new Map();
   for (const m of modulesDoc.modules || []) {
@@ -3151,7 +3646,11 @@ function cmdPreflight(flags = {}) {
   }
 
   const findings = [];
-  const pushFinding = (info) => findings.push(info);
+  const pushFinding = (info) =>
+    findings.push({
+      ...info,
+      snippet: redactSensitiveSnippet(info.snippet).replace(/\s+/g, ' ').slice(0, 120)
+    });
 
   const unwrap = (n) => {
     let cur = n;
@@ -3209,324 +3708,383 @@ function cmdPreflight(flags = {}) {
       (modInfo.layer === null && /(store|service|api|http|util)/i.test(relFile));
 
     if (runVueRules && (ext === '.vue' || /\.(js|ts|mjs)$/.test(ext))) {
-      for (const vf of scanVuePreflight(code, relFile, modInfo)) pushFinding(vf);
+      for (const vf of vueSfc.scanVuePreflight(code, relFile, modInfo, ts)) pushFinding(vf);
     }
 
+    const scanUnits = [];
     if (ext === '.vue') {
-      continue;
-    }
-
-    const kind = ext === '.ts' ? ts.ScriptKind.TS : ext === '.tsx' ? ts.ScriptKind.TSX : ts.ScriptKind.JSX;
-    const sf = ts.createSourceFile(absFile, code, ts.ScriptTarget.Latest, true, kind);
-
-    if (runOpenWcRules) {
-      for (const ofind of scanOpenWcPreflight(ts, sf, code, relFile, modInfo)) pushFinding(ofind);
-    }
-
-    const makeBase = (node, rule, severity, advice) => {
-      const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
-      return {
-        rule,
-        severity,
-        file: relFile,
-        line,
-        loc: `${relFile}:${line}`,
-        module: modInfo.name,
-        layer: modInfo.layer,
-        snippet: node.getText(sf).replace(/\s+/g, ' ').slice(0, 120),
-        advice
-      };
-    };
-
-    const stateVarScopes = [new Set()];
-    const hasStateVar = (name) => stateVarScopes.some((s) => s.has(name));
-
-    const inspectContractCandidate = (fnName, fnNode, anchorNode) => {
-      if (!isContractFile || !fnNode || !fnNode.body) return;
-      const startLine = sf.getLineAndCharacterOfPosition(anchorNode.getStart(sf)).line + 1;
-      const endLine = sf.getLineAndCharacterOfPosition(fnNode.getEnd()).line + 1;
-      if (endLine - startLine + 1 < 4) return;
-
-      let decisionCount = 0;
-      let hasObjOrMathOrHttp = false;
-      const walk = (n) => {
-        if (
-          ts.isIfStatement(n) ||
-          ts.isConditionalExpression(n) ||
-          ts.isCaseClause(n) ||
-          ts.isCatchClause(n)
-        ) {
-          decisionCount++;
-        } else if (ts.isObjectLiteralExpression(n)) {
-          hasObjOrMathOrHttp = true;
-        } else if (
-          ts.isBinaryExpression(n) &&
-          [
-            ts.SyntaxKind.AsteriskToken,
-            ts.SyntaxKind.SlashToken,
-            ts.SyntaxKind.PlusToken,
-            ts.SyntaxKind.MinusToken
-          ].includes(n.operatorToken.kind)
-        ) {
-          hasObjOrMathOrHttp = true;
-        } else if (ts.isCallExpression(n)) {
-          const c = n.expression.getText(sf).replace(/\s+/g, '');
-          if (httpCalleeRe.test(c)) hasObjOrMathOrHttp = true;
-        }
-        ts.forEachChild(n, walk);
-      };
-      walk(fnNode.body);
-
-      if (decisionCount === 0 && hasObjOrMathOrHttp) {
-        pushFinding({
-          ...makeBase(
-            anchorNode,
-            'CONTRACT_HOTSPOT_CANDIDATE',
-            'INFO',
-            `无分支纯组装/计算/请求函数 [${fnName}]（${endLine - startLine + 1} 行），建议补 Golden Input→Output 契约单测校验字段名、类型与公式`
-          ),
-          snippet: fnName
+      const sfc = vueSfc.parseVueSfc(code);
+      for (const blk of sfc.scripts) {
+        scanUnits.push({
+          text: blk.content,
+          lineOffset: blk.startLine - 1,
+          kind: blk.isTs ? ts.ScriptKind.TS : ts.ScriptKind.JS,
+          isVueScript: true,
+          isSetup: Boolean(blk.isSetup)
         });
       }
-    };
+    } else {
+      const kind = ext === '.ts' ? ts.ScriptKind.TS : ext === '.tsx' ? ts.ScriptKind.TSX : ts.ScriptKind.JSX;
+      scanUnits.push({ text: code, lineOffset: 0, kind, isVueScript: false, isSetup: false });
+    }
 
-    const visit = (node) => {
-      const isFnScope =
-        ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isMethodDeclaration(node);
-      if (isFnScope) stateVarScopes.push(new Set());
+    for (const unit of scanUnits) {
+      const sf = ts.createSourceFile(absFile, unit.text, ts.ScriptTarget.Latest, true, unit.kind);
 
-      // Track local React state & Zustand store variables inside current scope
-      if (ts.isVariableDeclaration(node) && node.initializer && ts.isCallExpression(node.initializer)) {
-        const initCallee = node.initializer.expression.getText(sf).replace(/\s+/g, '');
-        if (/^(?:React\.)?useState$/.test(initCallee) && ts.isArrayBindingPattern(node.name)) {
-          const first = node.name.elements[0];
-          if (first && ts.isBindingElement(first) && ts.isIdentifier(first.name)) {
-            stateVarScopes[stateVarScopes.length - 1].add(first.name.text);
-          }
-        } else if (/^(?:.*\.)?use[A-Z]\w*Store$/.test(initCallee) && ts.isIdentifier(node.name)) {
-          stateVarScopes[stateVarScopes.length - 1].add(node.name.text);
-        }
+      if (!unit.isVueScript && runOpenWcRules) {
+        for (const ofind of scanOpenWcPreflight(ts, sf, unit.text, relFile, modInfo)) pushFinding(ofind);
       }
 
-      if (runReactRules && ts.isCallExpression(node)) {
-        const callee = node.expression.getText(sf).replace(/\s+/g, '');
+      const makeBase = (node, rule, severity, advice) => {
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1 + unit.lineOffset;
+        return {
+          rule,
+          severity,
+          file: relFile,
+          line,
+          loc: `${relFile}:${line}`,
+          module: modInfo.name,
+          layer: modInfo.layer,
+          snippet: redactSensitiveSnippet(node.getText(sf)).replace(/\s+/g, ' ').slice(0, 120),
+          advice
+        };
+      };
 
-        // Rule 1: ZUSTAND_UNSHALLOW_OBJECT_SELECTOR (HIGH)
-        if (/^(?:.*\.)?use[A-Z]\w*Store$/.test(callee) && node.arguments.length === 1) {
-          const sel = unwrap(node.arguments[0]);
-          if ((ts.isArrowFunction(sel) || ts.isFunctionExpression(sel)) && returnsObjOrArray(sel)) {
-            pushFinding(
-              makeBase(
-                node,
-                'ZUSTAND_UNSHALLOW_OBJECT_SELECTOR',
-                'HIGH',
-                'Zustand selector 返回新对象/数组字面量且未包裹 useShallow 或传比较器，React 18 下极易引发无限重渲染'
-              )
-            );
+      const stateVarScopes = [new Set()];
+      const hasStateVar = (name) => stateVarScopes.some((s) => s.has(name));
+
+      const inspectContractCandidate = (fnName, fnNode, anchorNode) => {
+        if (!isContractFile || !fnNode || !fnNode.body) return;
+        const startLine = sf.getLineAndCharacterOfPosition(anchorNode.getStart(sf)).line + 1;
+        const endLine = sf.getLineAndCharacterOfPosition(fnNode.getEnd()).line + 1;
+        if (endLine - startLine + 1 < 4) return;
+
+        let decisionCount = 0;
+        let hasObjOrMathOrHttp = false;
+        const walk = (n) => {
+          if (
+            ts.isIfStatement(n) ||
+            ts.isConditionalExpression(n) ||
+            ts.isCaseClause(n) ||
+            ts.isCatchClause(n)
+          ) {
+            decisionCount++;
+          } else if (ts.isObjectLiteralExpression(n)) {
+            hasObjOrMathOrHttp = true;
+          } else if (
+            ts.isBinaryExpression(n) &&
+            [
+              ts.SyntaxKind.AsteriskToken,
+              ts.SyntaxKind.SlashToken,
+              ts.SyntaxKind.PlusToken,
+              ts.SyntaxKind.MinusToken
+            ].includes(n.operatorToken.kind)
+          ) {
+            hasObjOrMathOrHttp = true;
+          } else if (ts.isCallExpression(n)) {
+            const c = n.expression.getText(sf).replace(/\s+/g, '');
+            if (httpCalleeRe.test(c)) hasObjOrMathOrHttp = true;
           }
+          ts.forEachChild(n, walk);
+        };
+        walk(fnNode.body);
+
+        if (decisionCount === 0 && hasObjOrMathOrHttp) {
+          pushFinding({
+            ...makeBase(
+              anchorNode,
+              'CONTRACT_HOTSPOT_CANDIDATE',
+              'INFO',
+              `无分支纯组装/计算/请求函数 [${fnName}]（${endLine - startLine + 1} 行），建议补 Golden Input→Output 契约单测校验字段名、类型与公式`
+            ),
+            snippet: fnName
+          });
         }
+      };
 
-        // Rules 2, 3, 4: useEffect / useLayoutEffect checks
-        if (/^(?:React\.)?(?:useEffect|useLayoutEffect)$/.test(callee) && node.arguments.length >= 1) {
-          const cb = unwrap(node.arguments[0]);
-          if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
-            const cbBodyText = cb.body.getText(sf);
-            let hasAsyncOrSub = false;
-            let hasWriteHttpOrSideEffect = false;
-            let hasStateOrHttp = false;
-            let hasCleanup = false;
-            const hasCancelFlag =
-              cbBodyText.includes('AbortController') ||
-              /\b(cancelled|canceled|ignore|ignored|isMounted|mounted|aborted|active)\b/i.test(cbBodyText);
-            const hasRefGuard = /\.current\b/.test(cbBodyText);
+      const isPiniaDefineStoreCall = (n) =>
+        Boolean(n && ts.isCallExpression(n) && /(^|\.)defineStore$/.test(n.expression.getText(sf).replace(/\s+/g, '')));
 
-            const walkCb = (n, inNestedFn) => {
-              if (!inNestedFn && ts.isReturnStatement(n) && n.expression) {
-                const re = unwrap(n.expression);
-                if (
-                  ts.isArrowFunction(re) ||
-                  ts.isFunctionExpression(re) ||
-                  ts.isIdentifier(re) ||
-                  ts.isCallExpression(re)
-                ) {
-                  hasCleanup = true;
-                }
+      const visit = (node) => {
+        const isFnScope =
+          ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isMethodDeclaration(node);
+        if (isFnScope) stateVarScopes.push(new Set());
+
+        if (!unit.isVueScript) {
+          // Track local React state & Zustand store variables inside current scope
+          if (ts.isVariableDeclaration(node) && node.initializer && ts.isCallExpression(node.initializer)) {
+            const initCallee = node.initializer.expression.getText(sf).replace(/\s+/g, '');
+            if (/^(?:React\.)?useState$/.test(initCallee) && ts.isArrayBindingPattern(node.name)) {
+              const first = node.name.elements[0];
+              if (first && ts.isBindingElement(first) && ts.isIdentifier(first.name)) {
+                stateVarScopes[stateVarScopes.length - 1].add(first.name.text);
               }
-              const nextNested =
-                inNestedFn ||
-                ts.isFunctionDeclaration(n) ||
-                ts.isFunctionExpression(n) ||
-                ts.isArrowFunction(n);
-              if (ts.isAwaitExpression(n)) hasAsyncOrSub = true;
-              if (ts.isCallExpression(n)) {
-                const c = n.expression.getText(sf).replace(/\s+/g, '');
-                if (httpCalleeRe.test(c)) {
-                  hasAsyncOrSub = true;
-                  hasStateOrHttp = true;
-                }
-                if (/\.(post|put|delete|patch)$/i.test(c) || /^(?:window\.)?open$|^Modal\.confirm$/.test(c)) {
-                  hasWriteHttpOrSideEffect = true;
-                }
-                if (/\.then$/.test(c) || /^(?:window\.)?(?:addEventListener|setInterval|setTimeout)$/.test(c)) {
-                  hasAsyncOrSub = true;
-                }
-                if (/^set[A-Z]\w*$/.test(c) || /(^|\.)dispatch$/.test(c)) {
-                  hasStateOrHttp = true;
-                }
-              }
-              ts.forEachChild(n, (child) => walkCb(child, nextNested));
-            };
-            walkCb(cb.body, false);
+            } else if (/^(?:.*\.)?use[A-Z]\w*Store$/.test(initCallee) && ts.isIdentifier(node.name)) {
+              stateVarScopes[stateVarScopes.length - 1].add(node.name.text);
+            }
+          }
 
-            // Rule 2: EFFECT_UNSTABLE_OR_MISSING_DEPS (HIGH)
-            const commentText = getLeadingStatementComment(sf, code, node);
-            if (/eslint-disable/i.test(commentText) && /exhaustive-deps/i.test(commentText)) {
-              pushFinding(
-                makeBase(
-                  node,
-                  'EFFECT_UNSTABLE_OR_MISSING_DEPS',
-                  'HIGH',
-                  '手动屏蔽了 react-hooks/exhaustive-deps，请核对是否漏监听老分支 prop 变化或存在过期闭包'
-                )
-              );
-            } else if (node.arguments.length === 1 && hasStateOrHttp) {
-              pushFinding(
-                makeBase(
-                  node,
-                  'EFFECT_UNSTABLE_OR_MISSING_DEPS',
-                  'HIGH',
-                  'useEffect 缺少依赖数组且内部含请求/状态更新，每次渲染都会重复触发'
-                )
-              );
-            } else if (node.arguments.length >= 2 && ts.isArrayLiteralExpression(node.arguments[1])) {
-              const hasUnstable = node.arguments[1].elements.some((el) => {
-                const u = unwrap(el);
-                return (
-                  ts.isObjectLiteralExpression(u) ||
-                  ts.isArrayLiteralExpression(u) ||
-                  ts.isArrowFunction(u) ||
-                  ts.isFunctionExpression(u)
-                );
-              });
-              if (hasUnstable) {
+          if (runReactRules && ts.isCallExpression(node)) {
+            const callee = node.expression.getText(sf).replace(/\s+/g, '');
+
+            // Rule 1: ZUSTAND_UNSHALLOW_OBJECT_SELECTOR (HIGH)
+            if (/^(?:.*\.)?use[A-Z]\w*Store$/.test(callee) && node.arguments.length === 1) {
+              const sel = unwrap(node.arguments[0]);
+              if ((ts.isArrowFunction(sel) || ts.isFunctionExpression(sel)) && returnsObjOrArray(sel)) {
                 pushFinding(
                   makeBase(
                     node,
-                    'EFFECT_UNSTABLE_OR_MISSING_DEPS',
+                    'ZUSTAND_UNSHALLOW_OBJECT_SELECTOR',
                     'HIGH',
-                    '依赖数组含内联对象/数组/函数字面量，每次渲染引用变化易引发死循环或重复请求'
+                    'Zustand selector 返回新对象/数组字面量且未包裹 useShallow 或传比较器，React 18 下极易引发无限重渲染'
                   )
                 );
               }
             }
 
-            // Rule 3: EFFECT_ASYNC_STALE_CLOSURE_OR_NO_CLEANUP (HIGH)
-            if (/^(?:React\.)?useEffect$/.test(callee) && hasAsyncOrSub && !hasCleanup && !hasCancelFlag) {
-              pushFinding(
-                makeBase(
-                  node,
-                  'EFFECT_ASYNC_STALE_CLOSURE_OR_NO_CLEANUP',
-                  'HIGH',
-                  'useEffect 含异步请求/订阅/定时器但无 cleanup 函数或取消/mounted 标记，易引发卸载更新或竞态串数据'
-                )
-              );
+            // Rules 2, 3, 4: useEffect / useLayoutEffect checks
+            if (/^(?:React\.)?(?:useEffect|useLayoutEffect)$/.test(callee) && node.arguments.length >= 1) {
+              const cb = unwrap(node.arguments[0]);
+              if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
+                const cbBodyText = cb.body.getText(sf);
+                let hasAsyncOrSub = false;
+                let hasWriteHttpOrSideEffect = false;
+                let hasStateOrHttp = false;
+                let hasCleanup = false;
+                const hasCancelFlag =
+                  cbBodyText.includes('AbortController') ||
+                  /\b(cancelled|canceled|ignore|ignored|isMounted|mounted|aborted|active)\b/i.test(cbBodyText);
+                const hasRefGuard = /\.current\b/.test(cbBodyText);
+
+                const walkCb = (n, inNestedFn) => {
+                  if (!inNestedFn && ts.isReturnStatement(n) && n.expression) {
+                    const re = unwrap(n.expression);
+                    if (
+                      ts.isArrowFunction(re) ||
+                      ts.isFunctionExpression(re) ||
+                      ts.isIdentifier(re) ||
+                      ts.isCallExpression(re)
+                    ) {
+                      hasCleanup = true;
+                    }
+                  }
+                  const nextNested =
+                    inNestedFn ||
+                    ts.isFunctionDeclaration(n) ||
+                    ts.isFunctionExpression(n) ||
+                    ts.isArrowFunction(n);
+                  if (ts.isAwaitExpression(n)) hasAsyncOrSub = true;
+                  if (ts.isCallExpression(n)) {
+                    const c = n.expression.getText(sf).replace(/\s+/g, '');
+                    if (httpCalleeRe.test(c)) {
+                      hasAsyncOrSub = true;
+                      hasStateOrHttp = true;
+                    }
+                    if (/\.(post|put|delete|patch)$/i.test(c) || /^(?:window\.)?open$|^Modal\.confirm$/.test(c)) {
+                      hasWriteHttpOrSideEffect = true;
+                    }
+                    if (/\.then$/.test(c) || /^(?:window\.)?(?:addEventListener|setInterval|setTimeout)$/.test(c)) {
+                      hasAsyncOrSub = true;
+                    }
+                    if (/^set[A-Z]\w*$/.test(c) || /(^|\.)dispatch$/.test(c)) {
+                      hasStateOrHttp = true;
+                    }
+                  }
+                  ts.forEachChild(n, (child) => walkCb(child, nextNested));
+                };
+                walkCb(cb.body, false);
+
+                // Rule 2: EFFECT_UNSTABLE_OR_MISSING_DEPS (HIGH)
+                const commentText = getLeadingStatementComment(sf, unit.text, node);
+                if (/eslint-disable/i.test(commentText) && /exhaustive-deps/i.test(commentText)) {
+                  pushFinding(
+                    makeBase(
+                      node,
+                      'EFFECT_UNSTABLE_OR_MISSING_DEPS',
+                      'HIGH',
+                      '手动屏蔽了 react-hooks/exhaustive-deps，请核对是否漏监听老分支 prop 变化或存在过期闭包'
+                    )
+                  );
+                } else if (node.arguments.length === 1 && hasStateOrHttp) {
+                  pushFinding(
+                    makeBase(
+                      node,
+                      'EFFECT_UNSTABLE_OR_MISSING_DEPS',
+                      'HIGH',
+                      'useEffect 缺少依赖数组且内部含请求/状态更新，每次渲染都会重复触发'
+                    )
+                  );
+                } else if (node.arguments.length >= 2 && ts.isArrayLiteralExpression(node.arguments[1])) {
+                  const hasUnstable = node.arguments[1].elements.some((el) => {
+                    const u = unwrap(el);
+                    return (
+                      ts.isObjectLiteralExpression(u) ||
+                      ts.isArrayLiteralExpression(u) ||
+                      ts.isArrowFunction(u) ||
+                      ts.isFunctionExpression(u)
+                    );
+                  });
+                  if (hasUnstable) {
+                    pushFinding(
+                      makeBase(
+                        node,
+                        'EFFECT_UNSTABLE_OR_MISSING_DEPS',
+                        'HIGH',
+                        '依赖数组含内联对象/数组/函数字面量，每次渲染引用变化易引发死循环或重复请求'
+                      )
+                    );
+                  }
+                }
+
+                // Rule 3: EFFECT_ASYNC_STALE_CLOSURE_OR_NO_CLEANUP (HIGH)
+                if (/^(?:React\.)?useEffect$/.test(callee) && hasAsyncOrSub && !hasCleanup && !hasCancelFlag) {
+                  pushFinding(
+                    makeBase(
+                      node,
+                      'EFFECT_ASYNC_STALE_CLOSURE_OR_NO_CLEANUP',
+                      'HIGH',
+                      'useEffect 含异步请求/订阅/定时器但无 cleanup 函数或取消/mounted 标记，易引发卸载更新或竞态串数据'
+                    )
+                  );
+                }
+
+                // Rule 4: EFFECT_STRICTMODE_NON_IDEMPOTENT (MEDIUM)
+                if (
+                  /^(?:React\.)?useEffect$/.test(callee) &&
+                  node.arguments.length >= 2 &&
+                  hasWriteHttpOrSideEffect &&
+                  !hasRefGuard &&
+                  !hasCleanup
+                ) {
+                  pushFinding(
+                    makeBase(
+                      node,
+                      'EFFECT_STRICTMODE_NON_IDEMPOTENT',
+                      'MEDIUM',
+                      'useEffect 内含写请求/弹窗副作用且无 ref 守卫或清理逻辑，React 18 StrictMode 开发态会双触发'
+                    )
+                  );
+                }
+              }
             }
 
-            // Rule 4: EFFECT_STRICTMODE_NON_IDEMPOTENT (MEDIUM)
+            // Rule 5: DIRECT_STATE_MUTATION_IN_HANDLER (MEDIUM)
             if (
-              /^(?:React\.)?useEffect$/.test(callee) &&
-              node.arguments.length >= 2 &&
-              hasWriteHttpOrSideEffect &&
-              !hasRefGuard &&
-              !hasCleanup
+              ts.isPropertyAccessExpression(node.expression) &&
+              MUTATING_METHODS.has(node.expression.name.text) &&
+              ts.isIdentifier(node.expression.expression) &&
+              hasStateVar(node.expression.expression.text)
             ) {
               pushFinding(
                 makeBase(
                   node,
-                  'EFFECT_STRICTMODE_NON_IDEMPOTENT',
+                  'DIRECT_STATE_MUTATION_IN_HANDLER',
                   'MEDIUM',
-                  'useEffect 内含写请求/弹窗副作用且无 ref 守卫或清理逻辑，React 18 StrictMode 开发态会双触发'
+                  `直接原地修改 state/store 引用 [${node.expression.expression.text}.${node.expression.name.text}]，React 18 浅比较可能跳过重渲染`
                 )
               );
             }
           }
         }
 
-        // Rule 5: DIRECT_STATE_MUTATION_IN_HANDLER (MEDIUM)
-        if (
-          ts.isPropertyAccessExpression(node.expression) &&
-          MUTATING_METHODS.has(node.expression.name.text) &&
-          ts.isIdentifier(node.expression.expression) &&
-          hasStateVar(node.expression.expression.text)
-        ) {
-          pushFinding(
-            makeBase(
-              node,
-              'DIRECT_STATE_MUTATION_IN_HANDLER',
-              'MEDIUM',
-              `直接原地修改 state/store 引用 [${node.expression.expression.text}.${node.expression.name.text}]，React 18 浅比较可能跳过重渲染`
-            )
-          );
-        }
-      }
+        // Rule 6: CONTRACT_HOTSPOT_CANDIDATE (INFO)
+        const isExported = Boolean(
+          node.modifiers && node.modifiers.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+        );
+        const isPiniaSetupFn =
+          node.parent &&
+          ts.isBlock(node.parent) &&
+          node.parent.parent &&
+          (ts.isArrowFunction(node.parent.parent) || ts.isFunctionExpression(node.parent.parent)) &&
+          isPiniaDefineStoreCall(node.parent.parent.parent);
+        const isPiniaSetupVar =
+          node.parent &&
+          ts.isVariableDeclarationList(node.parent) &&
+          node.parent.parent &&
+          ts.isVariableStatement(node.parent.parent) &&
+          node.parent.parent.parent &&
+          ts.isBlock(node.parent.parent.parent) &&
+          node.parent.parent.parent.parent &&
+          (ts.isArrowFunction(node.parent.parent.parent.parent) || ts.isFunctionExpression(node.parent.parent.parent.parent)) &&
+          isPiniaDefineStoreCall(node.parent.parent.parent.parent.parent);
+        const isPiniaOptionsSection = (objParent) => {
+          const propAssign = objParent?.parent;
+          if (!propAssign || !ts.isPropertyAssignment(propAssign)) return false;
+          const secName = ts.isIdentifier(propAssign.name) ? propAssign.name.text : '';
+          if (secName !== 'actions' && secName !== 'getters') return false;
+          const storeObj = propAssign.parent;
+          return Boolean(storeObj && ts.isObjectLiteralExpression(storeObj) && isPiniaDefineStoreCall(storeObj.parent));
+        };
+        const isVueSetupTopFn = unit.isVueScript && unit.isSetup && node.parent && ts.isSourceFile(node.parent);
+        const isVueSetupTopVar =
+          unit.isVueScript &&
+          unit.isSetup &&
+          node.parent &&
+          ts.isVariableDeclarationList(node.parent) &&
+          node.parent.parent &&
+          ts.isVariableStatement(node.parent.parent) &&
+          node.parent.parent.parent &&
+          ts.isSourceFile(node.parent.parent.parent);
 
-      // Rule 6: CONTRACT_HOTSPOT_CANDIDATE (INFO)
-      const isExported = Boolean(
-        node.modifiers && node.modifiers.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
-      );
-      if (ts.isFunctionDeclaration(node) && isExported && node.name) {
-        inspectContractCandidate(node.name.text, node, node);
-      } else if (ts.isVariableStatement(node) && isExported) {
-        for (const decl of node.declarationList.declarations) {
-          if (ts.isIdentifier(decl.name) && decl.initializer) {
-            const init = unwrap(decl.initializer);
-            if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
-              inspectContractCandidate(decl.name.text, init, decl);
+        if (ts.isFunctionDeclaration(node) && node.name && (isExported || isPiniaSetupFn || isVueSetupTopFn)) {
+          inspectContractCandidate(node.name.text, node, node);
+        } else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+          const init = unwrap(node.initializer);
+          if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+            const stmtExported = Boolean(
+              node.parent?.parent &&
+                ts.isVariableStatement(node.parent.parent) &&
+                node.parent.parent.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+            );
+            if (stmtExported || isPiniaSetupVar || isVueSetupTopVar) {
+              inspectContractCandidate(node.name.text, init, node);
             }
           }
+        } else if (
+          ts.isPropertyAssignment(node) &&
+          (ts.isArrowFunction(unwrap(node.initializer)) || ts.isFunctionExpression(unwrap(node.initializer))) &&
+          node.parent &&
+          ts.isObjectLiteralExpression(node.parent)
+        ) {
+          const parentObj = node.parent;
+          const grand = parentObj.parent;
+          const isStoreOrExportObj =
+            (grand && ts.isExportAssignment(grand)) ||
+            (grand &&
+              ts.isCallExpression(grand) &&
+              /create$/.test(grand.expression.getText(sf).replace(/\s+/g, ''))) ||
+            (grand &&
+              ts.isArrowFunction(grand) &&
+              grand.parent &&
+              ts.isCallExpression(grand.parent) &&
+              /create$/.test(grand.parent.expression.getText(sf).replace(/\s+/g, ''))) ||
+            isPiniaOptionsSection(parentObj);
+          if (isStoreOrExportObj) {
+            const pName =
+              ts.isIdentifier(node.name) || ts.isStringLiteral(node.name) ? node.name.text : '(method)';
+            inspectContractCandidate(pName, unwrap(node.initializer), node);
+          }
+        } else if (ts.isMethodDeclaration(node) && node.parent && ts.isObjectLiteralExpression(node.parent)) {
+          const grand = node.parent.parent;
+          const isStoreOrExportObj =
+            (grand && ts.isExportAssignment(grand)) ||
+            (grand &&
+              ts.isArrowFunction(grand) &&
+              grand.parent &&
+              ts.isCallExpression(grand.parent) &&
+              /create$/.test(grand.parent.expression.getText(sf).replace(/\s+/g, ''))) ||
+            isPiniaOptionsSection(node.parent);
+          if (isStoreOrExportObj && node.name) {
+            inspectContractCandidate(node.name.getText(sf), node, node);
+          }
         }
-      } else if (
-        ts.isPropertyAssignment(node) &&
-        (ts.isArrowFunction(unwrap(node.initializer)) || ts.isFunctionExpression(unwrap(node.initializer))) &&
-        node.parent &&
-        ts.isObjectLiteralExpression(node.parent)
-      ) {
-        const parentObj = node.parent;
-        const grand = parentObj.parent;
-        const isStoreOrExportObj =
-          (grand && ts.isExportAssignment(grand)) ||
-          (grand &&
-            ts.isCallExpression(grand) &&
-            /create$/.test(grand.expression.getText(sf).replace(/\s+/g, ''))) ||
-          (grand &&
-            ts.isArrowFunction(grand) &&
-            grand.parent &&
-            ts.isCallExpression(grand.parent) &&
-            /create$/.test(grand.parent.expression.getText(sf).replace(/\s+/g, '')));
-        if (isStoreOrExportObj) {
-          const pName =
-            ts.isIdentifier(node.name) || ts.isStringLiteral(node.name) ? node.name.text : '(method)';
-          inspectContractCandidate(pName, unwrap(node.initializer), node);
-        }
-      } else if (ts.isMethodDeclaration(node) && node.parent && ts.isObjectLiteralExpression(node.parent)) {
-        const grand = node.parent.parent;
-        const isStoreOrExportObj =
-          (grand && ts.isExportAssignment(grand)) ||
-          (grand &&
-            ts.isArrowFunction(grand) &&
-            grand.parent &&
-            ts.isCallExpression(grand.parent) &&
-            /create$/.test(grand.parent.expression.getText(sf).replace(/\s+/g, '')));
-        if (isStoreOrExportObj && node.name) {
-          inspectContractCandidate(node.name.getText(sf), node, node);
-        }
-      }
 
-      ts.forEachChild(node, visit);
-      if (isFnScope) stateVarScopes.pop();
-    };
+        ts.forEachChild(node, visit);
+        if (isFnScope) stateVarScopes.pop();
+      };
 
-    visit(sf);
+      visit(sf);
+    }
   }
 
   const high = findings.filter((f) => f.severity === 'HIGH');
@@ -4400,86 +4958,98 @@ function cmdReport() {
 // Main Dispatch
 // ============================================================================
 
-const { cmd, arg1, flags } = parseCliArgs(process.argv.slice(2));
+try {
+  const { cmd, arg1, flags, passthrough } = parseCliArgs(process.argv.slice(2));
 
-switch (cmd) {
-  case 'init':
-    cmdInit(flags);
-    break;
-  case 'adopt':
-    cmdAdopt(flags);
-    break;
-  case 'verify-map':
-    cmdVerifyMap(flags);
-    break;
-  case 'status':
-    cmdStatus();
-    break;
-  case 'next':
-    cmdNext(flags);
-    break;
-  case 'audit':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdAudit(arg1);
-    break;
-  case 'diagnose':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdDiagnose(arg1, flags);
-    break;
-  case 'verify-diagnosis':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdVerifyDiagnosis(arg1);
-    break;
-  case 'start-fix':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdStartFix(arg1);
-    break;
-  case 'mark-fixed':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdMarkFixed(arg1, flags);
-    break;
-  case 'recheck':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdRecheck(arg1);
-    break;
-  case 'mark-verified':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdMarkVerified(arg1, flags);
-    break;
-  case 'reopen':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdReopen(arg1, flags);
-    break;
-  case 'quarantine':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdQuarantine(arg1, flags);
-    break;
-  case 'restore-patch':
-    if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
-    cmdRestorePatch(arg1);
-    break;
-  case 'retry':
-    cmdRetry(arg1, flags);
-    break;
-  case 'unblock-plan':
-    cmdUnblockPlan(flags);
-    break;
-  case 'sync-legacy':
-    cmdSyncLegacy(flags);
-    break;
-  case 'preflight':
-    cmdPreflight(flags);
-    break;
-  case 'e2e-init':
-    cmdE2eInit(flags);
-    break;
-  case 'e2e-run':
-    await cmdE2eRun(flags);
-    break;
-  case 'report':
-    cmdReport();
-    break;
-  default:
-    console.log('用法: node .github/skills/migrate-core/scripts/parity.mjs <init|adopt|verify-map|status|next|audit|diagnose|verify-diagnosis|start-fix|mark-fixed|recheck|mark-verified|reopen|quarantine|restore-patch|retry|unblock-plan|sync-legacy|preflight|e2e-init|e2e-run|report>');
-    process.exit(cmd ? 1 : 0);
+  switch (cmd) {
+    case 'init':
+      cmdInit(flags);
+      break;
+    case 'adopt':
+      cmdAdopt(flags);
+      break;
+    case 'verify-map':
+      cmdVerifyMap(flags);
+      break;
+    case 'status':
+      cmdStatus(flags);
+      break;
+    case 'next':
+      cmdNext(flags);
+      break;
+    case 'dirty-check':
+      cmdDirtyCheck(flags);
+      break;
+    case 'audit':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdAudit(arg1);
+      break;
+    case 'diagnose':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdDiagnose(arg1, flags);
+      break;
+    case 'verify-diagnosis':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdVerifyDiagnosis(arg1);
+      break;
+    case 'run-tests':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdRunTests(arg1, flags, passthrough);
+      break;
+    case 'start-fix':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdStartFix(arg1);
+      break;
+    case 'mark-fixed':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdMarkFixed(arg1, flags);
+      break;
+    case 'recheck':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdRecheck(arg1);
+      break;
+    case 'mark-verified':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdMarkVerified(arg1, flags);
+      break;
+    case 'reopen':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdReopen(arg1, flags);
+      break;
+    case 'quarantine':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdQuarantine(arg1, flags);
+      break;
+    case 'restore-patch':
+      if (!arg1) { console.error('缺少 <module>'); process.exit(1); }
+      cmdRestorePatch(arg1, flags);
+      break;
+    case 'retry':
+      cmdRetry(arg1, flags);
+      break;
+    case 'unblock-plan':
+      cmdUnblockPlan(flags);
+      break;
+    case 'sync-legacy':
+      cmdSyncLegacy(flags);
+      break;
+    case 'preflight':
+      cmdPreflight(flags);
+      break;
+    case 'e2e-init':
+      cmdE2eInit(flags);
+      break;
+    case 'e2e-run':
+      await cmdE2eRun(flags);
+      break;
+    case 'report':
+      cmdReport();
+      break;
+    default:
+      console.log('用法: node .github/skills/migrate-core/scripts/parity.mjs <init|adopt|verify-map|status|next|dirty-check|audit|diagnose|verify-diagnosis|run-tests|start-fix|mark-fixed|recheck|mark-verified|reopen|quarantine|restore-patch|retry|unblock-plan|sync-legacy|preflight|e2e-init|e2e-run|report>');
+      process.exit(cmd ? 1 : 0);
+  }
+} catch (err) {
+  console.error(`❌ ${err?.message || err}`);
+  process.exit(err?.exitCode || 1);
 }
