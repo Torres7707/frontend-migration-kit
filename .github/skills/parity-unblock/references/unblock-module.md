@@ -37,7 +37,9 @@
    - **定向关联单测（严禁在单模块阶段跑不带过滤的全量测试，必须核验实际通过测试数 > 0）**：
      优先调用：
      ```bash
-     node .github/skills/migrate-core/scripts/parity.mjs run-tests <模块名>
+     # 必须显式传测试命令（脚本不会自动读取 .parity/config.json 的 unitTest.runCmd）
+     node .github/skills/migrate-core/scripts/parity.mjs run-tests <模块名> --cmd '<定向单测命令>'
+     # 或直接透传 argv：run-tests <模块名> -- npx vitest related --run <本模块改动及新增文件...>
      ```
      对应各栈底层定向命令：
      - Open-WC：`npx web-test-runner <本模块对应测试文件...>`；

@@ -34,10 +34,13 @@
 依次运行以下校验（以 `.parity/config.json` 中检测到的命令为准）：
 1. 类型检查：运行 `config.typecheckCmd`（如配置了 `npx tsc --noEmit`，退出码为 0）；
 2. **定向关联单测（严禁在单模块阶段跑不带过滤的全量测试，必须核验实际通过测试数 > 0）**：
-   优先调用：
+   优先调用（**必须显式传测试命令**，脚本不会自动读取 `.parity/config.json` 的 `unitTest.runCmd`）：
    ```bash
-   node .github/skills/migrate-core/scripts/parity.mjs run-tests <模块名>
+   node .github/skills/migrate-core/scripts/parity.mjs run-tests <模块名> --cmd 'npx vitest related --run <本模块改动及新增文件...>'
+   # 或直接透传 argv（同样不走 shell）：
+   # node .github/skills/migrate-core/scripts/parity.mjs run-tests <模块名> -- npx vitest related --run <本模块改动及新增文件...>
    ```
+   *(`--cmd` 会被拒绝执行含 shell 元字符（`; & | ^ ( ) < > % !`、`$(`、反引号、换行）的命令；需要管道/重定向时请改用脚本文件 + `-- <argv...>` 传参。)*
    对应底层定向命令参考：
    - Open-WC：`npx web-test-runner <本模块对应测试文件...>`；
    - Jest：`npx jest --findRelatedTests <本模块改动及新增文件...>`（以及本模块直接对应的 `*.test.*`）；

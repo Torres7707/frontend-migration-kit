@@ -37,8 +37,11 @@ node .github/skills/migrate-core/scripts/parity.mjs recheck <模块名>
    - 按 `.parity/config.json` 配置运行 **`config.typecheckCmd`**（如有 TS，如 `npx tsc --noEmit`）；
    - 运行可核验的定向关联单测回执（**严禁使用跳过测试的空跑参数，实际通过测试数必须 > 0；严禁跑不带过滤的全量测试**）：
      ```bash
-     node .github/skills/migrate-core/scripts/parity.mjs run-tests <模块名>
+     node .github/skills/migrate-core/scripts/parity.mjs run-tests <模块名> --cmd 'npx vitest related --run <本模块改动及新增文件...>'
+     # 或直接透传 argv（同样不走 shell）：
+     # node .github/skills/migrate-core/scripts/parity.mjs run-tests <模块名> -- npx vitest related --run <本模块改动及新增文件...>
      ```
+     *(**必须显式传测试命令**：脚本不会自动读取 `.parity/config.json` 的 `unitTest.runCmd`；缺参数会直接报用法错误并以退出码 1 结束。`--cmd` 含 shell 元字符（`; & | ^ ( ) < > % !`、`$(`、反引号、换行）会被拒绝。)*
      各栈底层定向命令覆盖：
      - Open-WC：`npx web-test-runner <本模块对应测试文件...>`；
      - Jest：`npx jest --findRelatedTests <本模块改动及新增文件...>`（以及本模块直接对应的 `*.test.*`）；
