@@ -1,12 +1,19 @@
 node_modules/
 .DS_Store
 
-# 忽略临时过程与本地登录态文件，保留总结报告、留痕日志、迁移蓝图与豁免白名单
+# 忽略临时过程、运行态状态机、敏感画像与本地登录态文件，保留汇总报告与豁免白名单示例
 .migrate/tmp-*
 .migrate/dependency-dag.json
+.migrate/*-profile.json
+.migrate/migration-blueprint.json
+.migrate/state.json
+.migrate/history.jsonl
 .parity/*-audit.md
 .parity/*-diagnosis.md
 .parity/*-recheck.md
+.parity/e2e-report.md
+.parity/preflight-report.md
+.parity/e2e-auth-profile.json
 .parity/tmp-*
 .parity/snapshots/
 .parity/diagnosis/
